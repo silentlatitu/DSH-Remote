@@ -1,0 +1,8 @@
+DSH Remote 0.3.73 (Android versionCode 85)
+APK SHA-256: 30320B59659B78DB56ECFDCA6FDAB2E0983E5F671DCFAAA2FAC608FF7EBF8D47
+Windows + Android release package
+No token, tunnel URL, chat data or DSH credentials are included.
+C++ sources: cpp/pc (native screenshot helper) + cpp/android (reference)
+Android whale widget feature and its assets were removed.
+DSH plugins dsh-whale-widget / dshpet-dshwe are not included.
+Public repository build: freelane.py / OpenCode free-lane proxy is excluded.

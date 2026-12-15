@@ -1,0 +1,125 @@
+{
+  "name": "dsh-remote",
+  "displayName": "DSH Remote",
+  "description": "从 VS Code 调度电脑上的 DeepSeek Harness：会话列表、发消息、跑命令、看屏幕",
+  "version": "0.2.0",
+  "publisher": "local",
+  "engines": {
+    "vscode": "^1.80.0"
+  },
+  "categories": [
+    "Other"
+  ],
+  "main": "./extension.js",
+  "activationEvents": [
+    "onCommand:dshRemote.openChat",
+    "onCommand:dshRemote.sessions",
+    "onCommand:dshRemote.send",
+    "onCommand:dshRemote.newSession",
+    "onCommand:dshRemote.exec",
+    "onCommand:dshRemote.screen",
+    "onCommand:dshRemote.cancel",
+    "onCommand:dshRemote.browseFiles",
+    "onCommand:dshRemote.sendFile",
+    "onCommand:dshRemote.console",
+    "onCommand:dshRemote.model",
+    "onCommand:dshRemote.permission",
+    "onCommand:dshRemote.mode",
+    "onCommand:dshRemote.sessionMenu",
+    "onCommand:dshRemote.search",
+    "onCommand:dshRemote.status"
+  ],
+  "contributes": {
+    "configuration": {
+      "title": "DSH Remote",
+      "properties": {
+        "dshRemote.baseUrl": {
+          "type": "string",
+          "default": "http://127.0.0.1:8770",
+          "description": "bridge 地址（手机端同一个服务）"
+        },
+        "dshRemote.token": {
+          "type": "string",
+          "default": "",
+          "description": "bridge token，见 dsh-remote\\bridge\\bridge-token.txt"
+        },
+        "dshRemote.pollMs": {
+          "type": "number",
+          "default": 1500,
+          "description": "聊天面板刷新间隔（毫秒，0 表示关闭）"
+        },
+        "dshRemote.fileRoot": {
+          "type": "string",
+          "default": "",
+          "description": "电脑文件浏览的根目录，留空用用户主目录"
+        }
+      }
+    },
+    "commands": [
+      {
+        "command": "dshRemote.sessions",
+        "title": "DSH: 会话列表"
+      },
+      {
+        "command": "dshRemote.openChat",
+        "title": "DSH: 打开聊天面板"
+      },
+      {
+        "command": "dshRemote.send",
+        "title": "DSH: 发送消息到当前会话"
+      },
+      {
+        "command": "dshRemote.newSession",
+        "title": "DSH: 新建会话"
+      },
+      {
+        "command": "dshRemote.cancel",
+        "title": "DSH: 打断当前回合"
+      },
+      {
+        "command": "dshRemote.exec",
+        "title": "DSH: 在电脑上执行命令"
+      },
+      {
+        "command": "dshRemote.screen",
+        "title": "DSH: 查看电脑屏幕"
+      },
+      {
+        "command": "dshRemote.browseFiles",
+        "title": "DSH: 浏览电脑文件"
+      },
+      {
+        "command": "dshRemote.sendFile",
+        "title": "DSH: 把当前文件发送到会话"
+      },
+      {
+        "command": "dshRemote.console",
+        "title": "DSH: 打开控制台（cmd / PowerShell / Git Bash）"
+      },
+      {
+        "command": "dshRemote.model",
+        "title": "DSH: 切换模型 / 推理强度"
+      },
+      {
+        "command": "dshRemote.permission",
+        "title": "DSH: 切换权限"
+      },
+      {
+        "command": "dshRemote.mode",
+        "title": "DSH: 切换会话模式"
+      },
+      {
+        "command": "dshRemote.sessionMenu",
+        "title": "DSH: 会话操作（重命名 / 置顶 / 归档）"
+      },
+      {
+        "command": "dshRemote.search",
+        "title": "DSH: 搜索会话"
+      },
+      {
+        "command": "dshRemote.status",
+        "title": "DSH: 查看 bridge / DSH 状态"
+      }
+    ]
+  }
+}
