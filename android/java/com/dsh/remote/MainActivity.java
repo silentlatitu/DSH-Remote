@@ -82,6 +82,8 @@ public class MainActivity extends Activity {
     boolean showArchived = false;
     final java.util.Set<String> collapsedGroups = new java.util.HashSet<>();
     java.util.List<String[]> lastSessionItems;
+    String lastSessionsKey = "";
+    volatile long lastSessionsFetchAt = 0;
     final java.util.Map<String, String> fileRules = new java.util.HashMap<>();
     String userName = "於洪列";
     int sysTop = 0;
@@ -2340,8 +2342,8 @@ public class MainActivity extends Activity {
         chatHasMore = hasMore;
         chatFirstSeq = chatMsgs.size() > 0 ? chatMsgs.get(0).optInt("seq") : 0;
         buildChatView(scrollMode);
-        loadChatStats(currentSid);
-        loadGeneratedFiles(currentSid, false);
+        ui.postDelayed(() -> loadChatStats(currentSid), 300);
+        ui.postDelayed(() -> loadGeneratedFiles(currentSid, false), 600);
     }
 
     void loadEarlier() {
@@ -2371,6 +2373,7 @@ public class MainActivity extends Activity {
                 chatMsgs.addAll(0, fOlder);
                 chatHasMore = fHasMore;
                 if (!fOlder.isEmpty()) { chatFirstSeq = fOlder.get(0).optInt("seq"); }
+                while (chatMsgs.size() > 600) { chatMsgs.remove(0); }
                 buildChatView(0);
             });
         }).start();
@@ -4456,6 +4459,9 @@ public class MainActivity extends Activity {
     }
 
     void loadSessions() {
+        final long now = System.currentTimeMillis();
+        if (now - lastSessionsFetchAt < 3000 && lastSessionItems != null) { return; }
+        lastSessionsFetchAt = now;
         new Thread(() -> {
             final java.util.List<String[]> out = new java.util.ArrayList<>();
             String res = httpGet("/api/dsh/sessions?limit=40&archived=exclude");
@@ -4473,11 +4479,20 @@ public class MainActivity extends Activity {
     void fillSessions(final java.util.List<String[]> items) {
         if (sessionListBox == null) { return; }
         lastSessionItems = items;
-        sessionListBox.removeAllViews();
         if (items == null) {
+            sessionListBox.removeAllViews();
             sessionListBox.addView(tv("连接失败，检查连接设置", 13, MUTED));
             return;
         }
+        StringBuilder kb = new StringBuilder();
+        for (String[] it : items) {
+            for (String p : it) { kb.append(p).append('\u0001'); }
+            kb.append('\u0002');
+        }
+        final String key = kb.toString();
+        if (key.equals(lastSessionsKey) && sessionListBox.getChildCount() > 0) { return; }
+        lastSessionsKey = key;
+        sessionListBox.removeAllViews();
         if (items.isEmpty()) {
             sessionListBox.addView(tv("还没有会话", 13, MUTED));
             return;
