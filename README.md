@@ -6,11 +6,13 @@
 - 电脑端：Windows 10/11 x64
 - 手机端：Android 7.0+
 - 已在 DSH 桌面版 `0.2.2-rc.5` 上测试。
+- 开发交接与已知限制：见 [HANDOFF.md](HANDOFF.md)。
 
 ## 一、压缩包里的东西
 
 ```
 README.md                     本说明
+HANDOFF.md                    交接文档与已知限制
 Start.bat                     一键启动（推荐）
 Stop.bat                      停止 bridge / cloudflared
 Start-DSH-Remote.ps1          环境检查 + 下载缺失组件 + 启动
