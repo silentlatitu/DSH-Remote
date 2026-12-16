@@ -3738,7 +3738,19 @@ public class MainActivity extends Activity {
                     + "\",\"model\":\"" + jsonEsc(model) + "\""
                     + (effort == null || effort.length() == 0 ? "" : ",\"reasoningEffort\":\"" + jsonEsc(effort) + "\"")
                     + "}";
-            httpPost("/api/dsh/model", json);
+            ui.post(() -> toastMsg("正在切换模型…"));
+            final String res = httpPost("/api/dsh/model", json);
+            ui.post(() -> {
+                try {
+                    org.json.JSONObject o = new org.json.JSONObject(res == null ? "{\"ok\":false,\"error\":\"connect_failed\"}" : res);
+                    if (!o.optBoolean("ok")) {
+                        toastMsg("切换模型失败：" + o.optString("error"));
+                        loadContext(null);
+                    }
+                } catch (Exception e) {
+                    toastMsg("切换模型失败");
+                }
+            });
         }).start();
     }
 
@@ -4548,6 +4560,7 @@ public class MainActivity extends Activity {
                 sb.append(c);
             }
             prefs().edit().putString("collapsedGroups", sb.toString()).apply();
+            lastSessionsKey = "";
             if (lastSessionItems != null) { fillSessions(lastSessionItems); }
         });
         return h;
@@ -6256,12 +6269,13 @@ public class MainActivity extends Activity {
                 preset = "minimal";   // 本地模型走极简模式：系统提示/工具从 ~12k token 降到 ~2k，回复快很多
             }
             final String usedPreset = preset;
+            ui.post(() -> toastMsg("正在创建会话…"));
             String body = "{\"cwd\":\"" + jsonEsc(cwd) + "\""
                     + (usedPreset.length() == 0 ? "" : ",\"agentPreset\":\"" + jsonEsc(usedPreset) + "\"") + "}";
             final String res = httpPost("/api/dsh/new", body);
             ui.post(() -> {
                 try {
-                    org.json.JSONObject o = new org.json.JSONObject(res);
+                    org.json.JSONObject o = new org.json.JSONObject(res == null ? "{\"ok\":false,\"error\":\"connect_failed\"}" : res);
                     if (!o.optBoolean("ok")) {
                         showToastLine("新建失败：" + o.optString("error"));
                         return;

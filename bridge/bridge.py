@@ -1416,7 +1416,8 @@ class Handler(BaseHTTPRequestHandler):
         elif url.path == "/api/dsh/context":
             sid = query.get("sid", [""])[0] or None
             try:
-                self.send_json({"ok": True, **dshapi.context(sid)})
+                v = _misc_cached("context:" + (sid or "default"), 30.0, lambda: dshapi.context(sid))
+                self.send_json({"ok": True, **v})
             except Exception as exc:
                 self.send_json({"ok": False, "error": str(exc)}, 502)
         elif url.path == "/api/dsh/stream":
@@ -1839,6 +1840,9 @@ class Handler(BaseHTTPRequestHandler):
                 return
             try:
                 self.send_json({"ok": True, "selected": dshapi.select_model(sid, provider, model, effort)})
+                with _RPC_LOCK:
+                    _MISC_CACHE.pop("context:" + sid, None)
+                    _MISC_CACHE.pop("context:default", None)
             except Exception as exc:
                 self.send_json({"ok": False, "error": str(exc)}, 502)
         elif url.path == "/api/dsh/plugin":
@@ -1858,6 +1862,9 @@ class Handler(BaseHTTPRequestHandler):
                 return
             try:
                 self.send_json({"ok": True, "result": dshapi.set_permission(sid, preset)})
+                with _RPC_LOCK:
+                    _MISC_CACHE.pop("context:" + sid, None)
+                    _MISC_CACHE.pop("context:default", None)
             except Exception as exc:
                 self.send_json({"ok": False, "error": str(exc)}, 502)
         elif url.path == "/api/dsh/cancel":

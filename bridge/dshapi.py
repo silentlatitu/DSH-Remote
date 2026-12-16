@@ -784,8 +784,11 @@ if __name__ == "__main__":
             print("   ", x["role"], (x["text"] or "")[:60].replace("\n", " "))
 
 def model_catalog():
-    """session/modelCatalog：provider 分组 + 每个模型的推理等级。参数无。"""
-    return rpc("session/modelCatalog", with_request=False)
+    """模型目录：DSH NEXT 用 models/catalog，旧版用 session/modelCatalog。"""
+    try:
+        return rpc("models/catalog", with_request=False)
+    except Exception:
+        return rpc("session/modelCatalog", with_request=False)
 
 
 def select_model(sid, provider, model, effort=None):
