@@ -59,7 +59,7 @@ def _probe_authority(a):
         req.add_header("Cookie", _cookie_for(a))
         req.add_header("Content-Type", "application/json")
         req.data = json.dumps(env).encode()
-        with urllib.request.urlopen(req, timeout=3) as r:
+        with urllib.request.urlopen(req, timeout=15) as r:
             data = json.loads(r.read().decode("utf-8"))
             return bool((data.get("result") or {}).get("ok"))
     except Exception:
@@ -76,7 +76,7 @@ def discover_authority():
 
 def authority(force=False):
     global AUTH, _AUTH_AT
-    if not force and AUTH and time.time() - _AUTH_AT < 5:
+    if not force and AUTH and time.time() - _AUTH_AT < 600:
         return AUTH
     fixed = os.environ.get("DSH_AUTHORITY")
     if fixed:
@@ -122,16 +122,27 @@ def rpc(endpoint, args=None, timeout=20, with_request=True):
     method = endpoint
     env = {"type": "client-request", "rpcId": uuid.uuid4().hex,
            "method": method, "payload": {"args": dict(args or {}, **({"_request": {}} if with_request else {}))}}
-    req = urllib.request.Request("http://" + authority() + "/api/" + endpoint, method="POST")
-    req.add_header("Cookie", cookie())
-    req.add_header("Content-Type", "application/json")
-    req.data = json.dumps(env).encode()
-    with urllib.request.urlopen(req, timeout=timeout) as r:
-        data = json.loads(r.read().decode("utf-8"))
-    result = data.get("result") or {}
-    if not result.get("ok"):
-        raise RuntimeError((result.get("error") or {}).get("message", "rpc failed"))
-    return result.get("value")
+    last_exc = None
+    for attempt in (0, 1):
+        try:
+            req = urllib.request.Request("http://" + authority() + "/api/" + endpoint, method="POST")
+            req.add_header("Cookie", cookie())
+            req.add_header("Content-Type", "application/json")
+            req.data = json.dumps(env).encode()
+            with urllib.request.urlopen(req, timeout=timeout) as r:
+                data = json.loads(r.read().decode("utf-8"))
+            result = data.get("result") or {}
+            if not result.get("ok"):
+                raise RuntimeError((result.get("error") or {}).get("message", "rpc failed"))
+            return result.get("value")
+        except Exception as exc:
+            last_exc = exc
+            if attempt == 0:
+                try:
+                    authority(force=True)
+                except Exception:
+                    pass
+    raise last_exc
 
 
 # ---------- 业务封装 ----------

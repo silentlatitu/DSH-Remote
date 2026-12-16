@@ -141,7 +141,7 @@ def _find_dsh_exe():
 
 
 DSH_EXE = _find_dsh_exe()
-NSUDO = os.environ.get("NSUDO") or ""
+NSUDO = os.environ.get("NSUDO") or r"C:\systemtools_windows\NSudo 6.2.1812.31\x64\NSudo.exe"
 
 
 def desktop_file(name):
@@ -154,7 +154,6 @@ def desktop_file(name):
 PORT = 8770
 SHOT = os.path.join(HERE, "shot.jpg")
 STT_SCRIPT = os.path.join(HERE, "stt.ps1")
-NATIVE = os.path.join(HERE, "dshnative.exe")
 
 CAPTURE_PS = r"""
 Add-Type -AssemblyName System.Windows.Forms,System.Drawing
@@ -223,6 +222,9 @@ def root_session(root):
 
 
 def load_token():
+    # 令牌集中保存到 %LOCALAPPDATA%\DSH-Remote\bridge-token.txt，
+    # 这样多份 bridge 副本（桌面发布包 / 项目目录 / packaging 目录）共用同一个令牌，
+    # 避免“已在运行的 bridge 用了另一个 token”导致新副本误判未启动。
     if os.path.exists(CENTRAL_TOKEN_FILE):
         t = open(CENTRAL_TOKEN_FILE, "r", encoding="utf-8").read().strip()
         if t:
@@ -300,27 +302,15 @@ def launch_dsh():
 
 def screenshot(monitor=-1, maxw=1200, fmt="jpeg"):
     with _shot_lock:
+        template = CAPTURE_PNG_PS if fmt == "png" else CAPTURE_PS
+        script = (template.replace("__SHOT__", SHOT)
+                  .replace("__MON__", str(int(monitor)))
+                  .replace("__MAXW__", str(float(maxw))))
         try:
             if os.path.exists(SHOT):
                 os.remove(SHOT)
         except Exception:
             pass
-        # 优先使用原生 C++ 截屏（GDI BitBlt + GDI+ 缩放/编码），失败再回退 PowerShell
-        if os.path.isfile(NATIVE):
-            try:
-                r = subprocess.run([NATIVE, "screen", SHOT, str(int(monitor)), str(int(maxw)), ("png" if fmt == "png" else "jpeg")],
-                                   capture_output=True, timeout=20)
-                if r.returncode == 0:
-                    with open(SHOT, "rb") as f:
-                        data = f.read()
-                    _shot_cache["at"] = time.time()
-                    return data
-            except Exception:
-                pass
-        template = CAPTURE_PNG_PS if fmt == "png" else CAPTURE_PS
-        script = (template.replace("__SHOT__", SHOT)
-                  .replace("__MON__", str(int(monitor)))
-                  .replace("__MAXW__", str(float(maxw))))
         subprocess.run(["powershell", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
                         "-Command", script], capture_output=True, timeout=30)
         try:
@@ -333,16 +323,6 @@ def screenshot(monitor=-1, maxw=1200, fmt="jpeg"):
 
 
 def list_screens():
-    if os.path.isfile(NATIVE):
-        try:
-            out = subprocess.run([NATIVE, "screens"], capture_output=True, timeout=10).stdout
-            data = json.loads(out.decode("utf-8", "replace") or "[]")
-            if isinstance(data, dict):
-                data = [data]
-            if isinstance(data, list):
-                return data
-        except Exception:
-            pass
     try:
         out = subprocess.run(["powershell", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
                               "-Command", LIST_SCREENS_PS], capture_output=True, timeout=20).stdout
@@ -918,6 +898,133 @@ class _Shell:
             except Exception:
                 pass
 
+# ---------- DSH RPC 短缓存：DSH 本机接口在大会话/高负载下可能 10~20s 才返回，列表/历史/统计做短缓存 ----------
+_RPC_LOCK = threading.Lock()
+_SESS_CACHE = {}    # (limit, archived) -> {"at": t, "data": ...}
+_HIST_CACHE = {}    # sid -> {"at": t, "data": ...}
+_MISC_CACHE = {}    # "name:sid[:extra]" -> {"at": t, "data": ...}
+_SESS_TTL = 60.0
+_HIST_TTL = 8.0
+
+
+def _misc_cached(key, ttl, fetch):
+    with _RPC_LOCK:
+        item = _MISC_CACHE.get(key)
+    if item is not None and time.time() - item["at"] < ttl:
+        return item["data"]
+    data = fetch()
+    with _RPC_LOCK:
+        _MISC_CACHE[key] = {"at": time.time(), "data": data}
+    return data
+
+
+def _fetch_sessions(limit, archived):
+    return dshapi.sessions(limit, archived=archived)
+
+
+def _sessions_cached(limit, archived):
+    key = (limit, archived)
+    with _RPC_LOCK:
+        item = _SESS_CACHE.get(key)
+    if item is not None and time.time() - item["at"] < _SESS_TTL:
+        # 缓存有效直接回；超过 15s 就后台刷新一次（stale-while-revalidate）
+        if time.time() - item["at"] > 15 and not item.get("busy"):
+            item["busy"] = True
+            threading.Thread(target=_refresh_sessions_bg, args=(limit, archived), daemon=True).start()
+        return item["data"]
+    data = _fetch_sessions(limit, archived)
+    with _RPC_LOCK:
+        _SESS_CACHE[key] = {"at": time.time(), "data": data}
+    return data
+
+
+def _refresh_sessions_bg(limit, archived):
+    key = (limit, archived)
+    try:
+        data = _fetch_sessions(limit, archived)
+        with _RPC_LOCK:
+            _SESS_CACHE[key] = {"at": time.time(), "data": data}
+    except Exception:
+        pass
+    finally:
+        with _RPC_LOCK:
+            item = _SESS_CACHE.get(key)
+            if item is not None:
+                item["busy"] = False
+
+
+def _load_history(sid, limit, before):
+    data = dshapi.messages(sid, limit, before)
+    if not before:
+        try:
+            pending = dshapi.pending_messages(sid, data.get("messages") or [])
+            if pending:
+                data["messages"] = (data.get("messages") or []) + pending
+        except Exception:
+            pass
+    return data
+
+
+def _history_cached(sid, limit, before):
+    if before is not None:
+        return _load_history(sid, limit, before)
+    with _RPC_LOCK:
+        item = _HIST_CACHE.get(sid)
+    if item is not None:
+        age = time.time() - item["at"]
+        if age < _HIST_TTL:
+            return item["data"]
+        if age < 300 and not item.get("busy"):
+            item["busy"] = True
+            threading.Thread(target=_refresh_history_bg, args=(sid, limit), daemon=True).start()
+            return item["data"]
+    data = _load_history(sid, limit, before)
+    with _RPC_LOCK:
+        _HIST_CACHE[sid] = {"at": time.time(), "data": data}
+    return data
+
+
+def _refresh_history_bg(sid, limit):
+    try:
+        data = _load_history(sid, limit, None)
+        with _RPC_LOCK:
+            _HIST_CACHE[sid] = {"at": time.time(), "data": data}
+    except Exception:
+        pass
+    finally:
+        with _RPC_LOCK:
+            item = _HIST_CACHE.get(sid)
+            if item is not None:
+                item["busy"] = False
+
+
+def _invalidate_sessions():
+    with _RPC_LOCK:
+        _SESS_CACHE.clear()
+
+
+def _invalidate_history(sid):
+    with _RPC_LOCK:
+        _HIST_CACHE.pop(sid, None)
+
+
+def _prewarm_caches():
+    """启动后先预取会话列表和最近几个会话的历史，避免手机第一次打开等 DSH 慢接口十几秒。"""
+    time.sleep(2.0)
+    try:
+        rows = _sessions_cached(60, "all") or []
+        sids = [r.get("id") for r in rows if isinstance(r, dict)][:3]
+        for sid in sids:
+            if not sid:
+                continue
+            try:
+                _history_cached(sid, 20, None)
+            except Exception:
+                pass
+    except Exception:
+        pass
+
+
 class Handler(BaseHTTPRequestHandler):
     server_version = "DSHBridge/0.2"
 
@@ -1019,7 +1126,7 @@ class Handler(BaseHTTPRequestHandler):
             try:
                 limit = int(query.get("limit", ["60"])[0])
                 archived = query.get("archived", ["all"])[0]
-                self.send_json({"ok": True, "sessions": dshapi.sessions(limit, archived=archived)})
+                self.send_json({"ok": True, "sessions": _sessions_cached(limit, archived)})
             except Exception as exc:
                 self.send_json({"ok": False, "error": str(exc)}, 502)
         elif url.path == "/api/dsh/history":
@@ -1031,14 +1138,7 @@ class Handler(BaseHTTPRequestHandler):
                 limit = int(query.get("limit", ["60"])[0])
                 before = query.get("before", [""])[0]
                 before = int(before) if before else None
-                data = dshapi.messages(sid, limit, before)
-                if not before:
-                    try:
-                        pending = dshapi.pending_messages(sid, data.get("messages") or [])
-                        if pending:
-                            data["messages"] = (data.get("messages") or []) + pending
-                    except Exception:
-                        pass
+                data = _history_cached(sid, limit, before)
                 self.send_json({"ok": True, **data})
             except Exception as exc:
                 self.send_json({"ok": False, "error": str(exc)}, 502)
@@ -1049,7 +1149,9 @@ class Handler(BaseHTTPRequestHandler):
                 return
             try:
                 refresh = query.get("refresh", ["0"])[0] == "1"
-                self.send_json({"ok": True, "sid": sid, "files": dshapi.generated_files(sid, refresh)})
+                files = _misc_cached("generated:" + sid + ":" + ("1" if refresh else "0"), 20.0,
+                                     lambda: dshapi.generated_files(sid, refresh))
+                self.send_json({"ok": True, "sid": sid, "files": files})
             except Exception as exc:
                 self.send_json({"ok": False, "error": str(exc)}, 502)
         elif url.path == "/api/dsh/trajectory":
@@ -1095,7 +1197,8 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_json({"ok": False, "error": "sid_required"}, 400)
                 return
             try:
-                self.send_json({"ok": True, **dshapi.session_stats(sid)})
+                v = _misc_cached("stats:" + sid, 5.0, lambda: dshapi.session_stats(sid))
+                self.send_json({"ok": True, **v})
             except Exception as exc:
                 self.send_json({"ok": False, "error": str(exc)}, 502)
         elif url.path == "/api/dsh/search":
@@ -1203,7 +1306,7 @@ class Handler(BaseHTTPRequestHandler):
         elif url.path == "/api/dsh/state":
             sid = query.get("sid", [""])[0]
             try:
-                self.send_json({"ok": True, "state": dshapi.state(sid)})
+                self.send_json({"ok": True, "state": _misc_cached("state:" + sid, 2.0, lambda: dshapi.state(sid))})
             except Exception as exc:
                 self.send_json({"ok": False, "error": str(exc)}, 502)
         elif url.path == "/api/dsh/meme/image":
@@ -1484,6 +1587,8 @@ class Handler(BaseHTTPRequestHandler):
                         raise
                 self.send_json({"ok": True, "sid": sid, "title": title, "cwd": cwd,
                                 "accepted": bool(r.get("accepted")), "mode": mode})
+                _invalidate_history(sid)
+                _invalidate_sessions()
             except Exception as exc:
                 self.send_json({"ok": False, "error": str(exc)}, 502)
         elif url.path == "/api/dsh/new":
@@ -1492,6 +1597,7 @@ class Handler(BaseHTTPRequestHandler):
                 preset = (payload.get("agentPreset") or "").strip() or None
                 v = dshapi.create(cwd, preset, attach_workspace=True)
                 self.send_json({"ok": True, "sid": v.get("sessionId"), "agentPreset": v.get("agentPreset")})
+                _invalidate_sessions()
             except Exception as exc:
                 self.send_json({"ok": False, "error": str(exc)}, 502)
         elif url.path == "/api/dsh/rename":
@@ -1500,6 +1606,7 @@ class Handler(BaseHTTPRequestHandler):
             try:
                 dshapi.rename(sid, title)
                 self.send_json({"ok": True})
+                _invalidate_sessions()
             except Exception as exc:
                 self.send_json({"ok": False, "error": str(exc)}, 500)
         elif url.path == "/api/shell/open":
@@ -1514,7 +1621,7 @@ class Handler(BaseHTTPRequestHandler):
             self.send_json({"ok": True})
         elif url.path == "/api/client/exit":
             # App 退出时调用：只清理 App 使用期间拉起的临时 shell 进程树；
-            # 不动 DSH 本体、cloudflared 隧道等核心进程/文件
+            # 不动 DSH 本体、cloudflared 隧道、freelane 代理等核心进程/文件
             _Shell.close()
             self.send_json({"ok": True})
         elif url.path == "/api/wol":
@@ -1549,6 +1656,7 @@ class Handler(BaseHTTPRequestHandler):
             try:
                 v = dshapi.pin(sid, on)
                 self.send_json({"ok": True, "value": v})
+                _invalidate_sessions()
             except Exception as exc:
                 self.send_json({"ok": False, "error": str(exc)}, 500)
         elif url.path == "/api/dsh/archive":
@@ -1557,6 +1665,7 @@ class Handler(BaseHTTPRequestHandler):
             try:
                 v = dshapi.archive(sid, on)
                 self.send_json({"ok": True, "value": v})
+                _invalidate_sessions()
             except Exception as exc:
                 self.send_json({"ok": False, "error": str(exc)}, 500)
         elif url.path == "/api/dsh/retry":
@@ -1571,6 +1680,7 @@ class Handler(BaseHTTPRequestHandler):
                     return
                 dshapi.prompt(sid, text)
                 self.send_json({"ok": True, "text": text[:200]})
+                _invalidate_history(sid)
             except Exception as exc:
                 self.send_json({"ok": False, "error": str(exc)}, 502)
         elif url.path == "/api/dsh/feedback":
@@ -1648,10 +1758,17 @@ def main():
     print("  port  :", PORT)
     print("  dsh   :", DSH_EXE)
     try:
+        import freelane
+        freelane.start()
+        print("  free  : 127.0.0.1:18890 -> opencode free lane")
+    except Exception as exc:
+        print("  free  : proxy failed:", exc)
+    try:
         start_tunnel()
     except Exception as exc:
         print("  tunnel: start failed:", exc)
     server = ThreadingHTTPServer(("0.0.0.0", PORT), Handler)
+    threading.Thread(target=_prewarm_caches, daemon=True).start()
     try:
         server.serve_forever()
     except KeyboardInterrupt:
