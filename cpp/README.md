@@ -6,7 +6,7 @@
 | 端 | 实际执行文件 | C++ 源码 | 说明 |
 | --- | --- | --- | --- |
 | 电脑 | `bridge\dshnative.exe` | `cpp\pc\screencapture.cpp` | 真实参与运行，bridge 优先调用它截屏/枚举显示器 |
-| 手机 | `android\DSHRemote-debug.apk` | `cpp\android\screen_view.cpp` | 对照参考实现，便于阅读；APK 本身仍是 Java（0.3.80） |
+| 手机 | `android\DSHRemote-debug.apk` | `cpp\android\screen_view.cpp` | 对照参考实现，便于阅读；APK 本身仍是 Java（0.3.81） |
 
 ## 电脑端 `pc/`
 
@@ -37,6 +37,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\cpp\android\build.ps1
 ```
 
 `frame.jpg` 可以是从 `/api/screen.jpg` 保存的一帧；demo 会按手机端的缩放/平移规则算出显示结果并写到 `view.png`。
+
 
 
 

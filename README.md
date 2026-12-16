@@ -2,7 +2,7 @@
 
 一个不依赖 DSH 官方手机端插件的远程客户端：电脑上运行一个 Python bridge，安卓 App 通过局域网或 Cloudflare 隧道连接电脑上的 **DeepSeek Harness（DSH）桌面版**，和电脑共用同一个 DSH 会话。
 
-- 当前版本：**0.3.80**（Android versionCode 92）
+- 当前版本：**0.3.81**（Android versionCode 93）
 - 下载：GitHub Releases（推荐）：`https://github.com/silentlatitu/DSH-Remote/releases`
 - 电脑端：Windows 10/11 x64
 - 手机端：Android 7.0+
@@ -159,7 +159,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\android\build.ps1
 
 ## 七、版本与兼容性
 
-- Android APK 版本：0.3.80（versionCode 92），最低 Android 7.0（API 24）。
+- Android APK 版本：0.3.81（versionCode 93），最低 Android 7.0（API 24）。
 - bridge 面向 Windows 10/11，使用 Python 标准库；语音识别依赖 Windows System.Speech 和中文识别器。
 - bridge 通过本机 DSH 的 HTTP/WebSocket RPC 通信，DSH 重启后端口变化会自动探测。DSH 大版本升级后接口若变化，需要更新 `bridge\dshapi.py`。
 - 首次使用建议先在电脑上打开 DSH 登录并确认能正常对话，再用手机连接。
@@ -167,7 +167,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\android\build.ps1
 ## 八、C++ 源码与原生截屏
 
 - 电脑端：`cpp/pc/screencapture.cpp` 是实际使用的 C++ 截屏/枚举显示器助手，编译产物为 `bridge\dshnative.exe`。bridge 调用它生成 JPEG/PNG；如果该 exe 不存在，会自动回退到原来的 PowerShell 实现。重新编译：`powershell -NoProfile -ExecutionPolicy Bypass -File .\cpp\pc\build.ps1`。
-- 手机端：`cpp/android/screen_view.cpp` 是手机端投屏查看（取帧策略、解码、缩放/平移）的 C++ 对照源码，便于阅读；手机端实际执行文件仍是 `android\DSHRemote-debug.apk`（Java，0.3.80）。`cpp/README.md` 有详细说明。
+- 手机端：`cpp/android/screen_view.cpp` 是手机端投屏查看（取帧策略、解码、缩放/平移）的 C++ 对照源码，便于阅读；手机端实际执行文件仍是 `android\DSHRemote-debug.apk`（Java，0.3.81）。`cpp/README.md` 有详细说明。
 
 ## 九、HarmonyOS NEXT 手机端
 
@@ -195,6 +195,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\android\build.ps1
 - 公开仓库版**不包含** `freelane.py`（OpenCode 免费通道代理）；如需接入其他模型，请在 DSH 中自行配置。
 - 本项目与 DeepSeek / DeepSeek Harness 官方无隶属或背书关系；“DeepSeek”“DeepSeek Harness”归其权利人所有。使用本软件产生的账号、服务条款与合规责任由使用者自行承担。
 - 本软件提供远程命令、文件访问、投屏等能力，请仅用于自己控制的设备，并妥善保管访问令牌。
+
 
 
 
