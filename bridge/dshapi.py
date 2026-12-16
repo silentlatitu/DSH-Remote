@@ -16,13 +16,14 @@ def _candidate_authorities():
     import subprocess
     out = []
     try:
-        tl = subprocess.run(["tasklist", "/FI", "IMAGENAME eq DeepSeek Harness.exe", "/FO", "CSV", "/NH"],
-                            capture_output=True, text=True, timeout=15).stdout
         pids = set()
-        for line in tl.splitlines():
-            parts = [p.strip('"') for p in line.split(",")]
-            if len(parts) >= 2 and "DeepSeek" in parts[0]:
-                pids.add(parts[1])
+        for image in ("DeepSeek Harness.exe", "DSH NEXT.exe"):
+            tl = subprocess.run(["tasklist", "/FI", "IMAGENAME eq " + image, "/FO", "CSV", "/NH"],
+                                capture_output=True, text=True, timeout=15).stdout
+            for line in tl.splitlines():
+                parts = [p.strip('"') for p in line.split(",")]
+                if len(parts) >= 2 and parts[0].lower() == image.lower():
+                    pids.add(parts[1])
         if not pids:
             return out
         ns = subprocess.run(["netstat", "-ano"], capture_output=True, text=True, timeout=20).stdout

@@ -9,11 +9,16 @@ $ProgressPreference = 'SilentlyContinue'
 
 $Root = Split-Path -Parent $MyInvocation.MyCommand.Path
 $BridgeDir = Join-Path $Root 'bridge'
+if (-not (Test-Path (Join-Path $BridgeDir 'bridge.py'))) {
+    $ParentBridge = Join-Path (Split-Path -Parent $Root) 'bridge'
+    if (Test-Path (Join-Path $ParentBridge 'bridge.py')) { $BridgeDir = $ParentBridge }
+}
+$AssetRoot = Split-Path -Parent $BridgeDir
 $BridgePy = Join-Path $BridgeDir 'bridge.py'
 $TokenFile = Join-Path $BridgeDir 'bridge-token.txt'
 $TunnelFile = Join-Path $BridgeDir 'tunnel_url.txt'
-$ApkPath = Join-Path $Root 'android\DSHRemote-debug.apk'
-$RootApkPath = Join-Path $Root 'DSHRemote-debug.apk'
+$ApkPath = Join-Path $AssetRoot 'android\DSHRemote-debug.apk'
+$RootApkPath = Join-Path $AssetRoot 'DSHRemote-debug.apk'
 $BridgeBase = 'http://127.0.0.1:8770'
 
 function Ask-YesNo {
@@ -60,9 +65,31 @@ function Find-Python {
     return $null
 }
 
+function Get-DSHProcesses {
+    $list = @()
+    foreach ($name in @('DSH NEXT', 'DeepSeek Harness')) {
+        try { $list += @(Get-Process -Name $name -ErrorAction SilentlyContinue) } catch { }
+    }
+    return $list
+}
+
 function Find-DSH {
     $cands = @()
     if ($env:DSH_EXE) { $cands += ($env:DSH_EXE.Trim().Trim('"')) }
+    try {
+        Get-DSHProcesses | ForEach-Object {
+            try { if ($_.Path) { $cands += $_.Path } } catch { }
+        }
+    } catch { }
+    if ($env:LOCALAPPDATA) {
+        $cands += (Join-Path $env:LOCALAPPDATA 'Programs\DSH NEXT\DSH NEXT.exe')
+        $cands += (Join-Path $env:LOCALAPPDATA 'DSH NEXT\DSH NEXT.exe')
+    }
+    foreach ($b in @($env:ProgramFiles, ${env:ProgramFiles(x86)})) {
+        if ($b) {
+            $cands += (Join-Path $b 'DSH NEXT\DSH NEXT.exe')
+        }
+    }
     if ($env:LOCALAPPDATA) {
         $cands += (Join-Path $env:LOCALAPPDATA 'Programs\DeepSeek Harness\DeepSeek Harness.exe')
         $cands += (Join-Path $env:LOCALAPPDATA 'DeepSeek Harness\DeepSeek Harness.exe')
@@ -70,11 +97,6 @@ function Find-DSH {
     foreach ($b in @($env:ProgramFiles, ${env:ProgramFiles(x86)})) {
         if ($b) { $cands += (Join-Path $b 'DeepSeek Harness\DeepSeek Harness.exe') }
     }
-    try {
-        Get-Process -Name 'DeepSeek Harness' -ErrorAction SilentlyContinue | ForEach-Object {
-            try { if ($_.Path) { $cands += $_.Path } } catch { }
-        }
-    } catch { }
     $regRoots = @(
         'HKLM:\Software\Microsoft\Windows\CurrentVersion\Uninstall\*',
         'HKLM:\Software\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\*',
@@ -83,11 +105,12 @@ function Find-DSH {
     foreach ($rp in $regRoots) {
         try {
             Get-ItemProperty $rp -ErrorAction SilentlyContinue |
-                Where-Object { $_.DisplayName -like '*DeepSeek Harness*' } |
+                Where-Object { $_.DisplayName -like '*DeepSeek Harness*' -or $_.DisplayName -like '*DSH NEXT*' } |
                 ForEach-Object {
                     if ($_.InstallLocation) {
                         $loc = [string]$_.InstallLocation
                         $loc = $loc.Trim().Trim('"')
+                        $cands += (Join-Path $loc 'DSH NEXT.exe')
                         $cands += (Join-Path $loc 'DeepSeek Harness.exe')
                     }
                     if ($_.DisplayIcon) {
@@ -267,7 +290,7 @@ if (-not $cloudflared) {
 }
 
 if (-not $NoStartDsh) {
-    $dshProc = Get-Process -Name 'DeepSeek Harness' -ErrorAction SilentlyContinue
+    $dshProc = Get-DSHProcesses
     if (-not $dshProc) {
         Write-Host '正在启动 DeepSeek Harness...'
         try { Start-Process -FilePath $dshPath } catch { Write-Host "启动 DSH 失败：$($_.Exception.Message)" -ForegroundColor Yellow }

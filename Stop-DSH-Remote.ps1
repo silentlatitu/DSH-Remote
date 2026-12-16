@@ -1,6 +1,10 @@
-﻿$ErrorActionPreference = 'Stop'
+$ErrorActionPreference = 'Stop'
 $Root = Split-Path -Parent $MyInvocation.MyCommand.Path
 $BridgeDir = Join-Path $Root 'bridge'
+if (-not (Test-Path (Join-Path $BridgeDir 'bridge.py'))) {
+    $ParentBridge = Join-Path (Split-Path -Parent $Root) 'bridge'
+    if (Test-Path (Join-Path $ParentBridge 'bridge.py')) { $BridgeDir = $ParentBridge }
+}
 $BridgePy = Join-Path $BridgeDir 'bridge.py'
 
 $stopped = 0

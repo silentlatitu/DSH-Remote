@@ -71,6 +71,10 @@ def _find_dsh_exe():
     pf = os.environ.get("ProgramFiles") or r"C:\Program Files"
     pf86 = os.environ.get("ProgramFiles(x86)") or r"C:\Program Files (x86)"
     candidates += [
+        os.path.join(local, "Programs", "DSH NEXT", "DSH NEXT.exe"),
+        os.path.join(local, "DSH NEXT", "DSH NEXT.exe"),
+        os.path.join(pf, "DSH NEXT", "DSH NEXT.exe"),
+        os.path.join(pf86, "DSH NEXT", "DSH NEXT.exe"),
         os.path.join(local, "Programs", "DeepSeek Harness", "DeepSeek Harness.exe"),
         os.path.join(local, "DeepSeek Harness", "DeepSeek Harness.exe"),
         os.path.join(pf, "DeepSeek Harness", "DeepSeek Harness.exe"),
@@ -109,7 +113,7 @@ def _find_dsh_exe():
                         dn = str(winreg.QueryValueEx(k, "DisplayName")[0])
                     except Exception:
                         dn = ""
-                    if "deepseek harness" not in dn.lower():
+                    if "deepseek harness" not in dn.lower() and "dsh next" not in dn.lower():
                         continue
                     for valname in ("InstallLocation", "DisplayIcon", "UninstallString"):
                         try:
@@ -121,9 +125,10 @@ def _find_dsh_exe():
                         if v.lower().endswith(".exe") and os.path.isfile(v):
                             return v
                         if v and os.path.isdir(v):
-                            exe = os.path.join(v, "DeepSeek Harness.exe")
-                            if os.path.isfile(exe):
-                                return exe
+                            for exe_name in ("DSH NEXT.exe", "DeepSeek Harness.exe"):
+                                exe = os.path.join(v, exe_name)
+                                if os.path.isfile(exe):
+                                    return exe
                 except Exception:
                     pass
     except Exception:
@@ -252,15 +257,16 @@ _shot_cache = {"at": 0.0}
 
 
 def dsh_pid():
-    try:
-        out = subprocess.run(
-            ["tasklist", "/FI", "IMAGENAME eq DeepSeek Harness.exe", "/FO", "CSV", "/NH"],
-            capture_output=True, text=True, timeout=10).stdout
-        for line in out.splitlines():
-            if "DeepSeek Harness.exe" in line:
-                return int(line.split(",")[1].strip('"'))
-    except Exception:
-        pass
+    for image in ("DeepSeek Harness.exe", "DSH NEXT.exe"):
+        try:
+            out = subprocess.run(
+                ["tasklist", "/FI", "IMAGENAME eq " + image, "/FO", "CSV", "/NH"],
+                capture_output=True, text=True, timeout=10).stdout
+            for line in out.splitlines():
+                if image in line:
+                    return int(line.split(",")[1].strip('"'))
+        except Exception:
+            pass
     return None
 
 
