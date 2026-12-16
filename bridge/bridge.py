@@ -566,22 +566,16 @@ def power_action(action):
     elif act == "monitor_off":
         if os.name != "nt":
             raise ValueError("unsupported")
-        # 可选：通过环境变量 DSH_MONITOR_OFF_PS1 指定关闭显示器脚本；需要管理员权限时用 NSudo 提权运行
+        # 默认用系统自带能力关闭显示器（不依赖用户桌面上的 lnk/ps1）；
+        # 用户如果自备了提权脚本，可通过环境变量 DSH_MONITOR_OFF_PS1 指定覆盖。
         ps1 = os.environ.get("DSH_MONITOR_OFF_PS1") or ""
-        if os.path.isfile(ps1) and os.path.isfile(NSUDO):
-            try:
-                subprocess.Popen([NSUDO, "-U:T", "-ShowWindowMode:Hide",
-                                  r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe",
-                                  "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", ps1],
-                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                                 creationflags=0x08000000)
-                return act
-            except Exception:
-                pass
-        lnk = desktop_file("关闭显示器.lnk")
-        if os.path.isfile(lnk):
-            subprocess.Popen(["cmd.exe", "/c", "start", "", lnk], stdout=subprocess.DEVNULL,
-                             stderr=subprocess.DEVNULL, creationflags=0x08000000)
+        if ps1 and os.path.isfile(ps1):
+            cmd_line = [r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe",
+                        "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", ps1]
+            if os.path.isfile(NSUDO):
+                cmd_line = [NSUDO, "-U:T", "-ShowWindowMode:Hide"] + cmd_line
+            subprocess.Popen(cmd_line, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                             creationflags=0x08000000)
             return act
         import ctypes
         HWND_BROADCAST = 0xFFFF
@@ -596,11 +590,8 @@ def power_action(action):
     elif act == "hibernate":
         if os.name != "nt":
             raise ValueError("unsupported")
-        bat = desktop_file("休眠.bat")
-        if os.path.isfile(bat):
-            cmd = ["cmd.exe", "/c", bat]
-        else:
-            cmd = ["shutdown", "/h"]
+        custom = os.environ.get("DSH_HIBERNATE_CMD") or ""
+        cmd = ["cmd.exe", "/c", custom] if custom else ["shutdown", "/h"]
     else:
         raise ValueError("unknown action")
     subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,

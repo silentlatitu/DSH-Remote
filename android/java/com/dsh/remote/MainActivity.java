@@ -76,6 +76,7 @@ public class MainActivity extends Activity {
     final java.util.Set<String> thinkOpenKeys = new java.util.HashSet<>();
     final java.util.Set<String> thinkClosedKeys = new java.util.HashSet<>();
     boolean themeDark = false;
+    String launcherIcon = "default";
     boolean steerWhenBusy = true;
     boolean showArchived = false;
     final java.util.Set<String> collapsedGroups = new java.util.HashSet<>();
@@ -243,6 +244,7 @@ public class MainActivity extends Activity {
         root.setBackgroundColor(BG);
         setContentView(root);
         loadPrefs();
+        applyLauncherIcon(launcherIcon);
         applyThemeWindow();
         startConnectivity();
         startConnMonitor();
@@ -5292,6 +5294,7 @@ public class MainActivity extends Activity {
                 else if ("界面风格".equals(key)) { showThemePicker(); }
                 else if ("繁忙时发送方式".equals(key)) { showSteerPicker(); }
                 else if ("主题色".equals(key)) { showAccentPicker(); }
+                else if ("应用图标".equals(key)) { showIconPicker(); }
                 else if ("显示表情包图片".equals(key)) {
                     final boolean nv = !showMemes;
                     confirmToggle("显示表情包图片", "将切换到「" + (nv ? "开" : "关") + "」，确定吗？", () -> {
@@ -5430,6 +5433,7 @@ public class MainActivity extends Activity {
         addSection(page, "界面", new String[][] {
             { "界面风格", themeDark ? "深色" : "浅色" },
             { "主题色", accentLabel() },
+            { "应用图标", iconLabel() },
             { "字体大小", fontSizeLabel() },
         });
         addSection(page, "聊天", new String[][] {
@@ -5450,6 +5454,56 @@ public class MainActivity extends Activity {
                 .setPositiveButton("应用", (d, w) -> {
                     if (choice[0] != themeDark) { setThemeDark(choice[0]); }
                     else { refreshStylePage(); }
+                })
+                .setNegativeButton("取消", null)
+                .show();
+    }
+
+    void applyLauncherIcon(String id) {
+        String[] ids = { "default", "blue", "purple", "green", "dark", "pink", "orange" };
+        String target = null;
+        for (String s : ids) {
+            if (s.equals(id)) { target = s; break; }
+        }
+        if (target == null) { target = "default"; }
+        android.content.pm.PackageManager pm = getPackageManager();
+        for (String s : ids) {
+            String alias = "com.dsh.remote.Launcher" + Character.toUpperCase(s.charAt(0)) + s.substring(1);
+            int state = s.equals(target)
+                    ? android.content.pm.PackageManager.COMPONENT_ENABLED_STATE_ENABLED
+                    : android.content.pm.PackageManager.COMPONENT_ENABLED_STATE_DISABLED;
+            pm.setComponentEnabledSetting(new android.content.ComponentName("com.dsh.remote", alias),
+                    state, android.content.pm.PackageManager.DONT_KILL_APP);
+        }
+        launcherIcon = target;
+    }
+
+    String iconLabel() {
+        if ("blue".equals(launcherIcon)) { return "蓝色"; }
+        if ("purple".equals(launcherIcon)) { return "紫色"; }
+        if ("green".equals(launcherIcon)) { return "绿色"; }
+        if ("dark".equals(launcherIcon)) { return "深色"; }
+        if ("pink".equals(launcherIcon)) { return "粉色"; }
+        if ("orange".equals(launcherIcon)) { return "橙色"; }
+        return "蓝紫渐变（默认）";
+    }
+
+    void showIconPicker() {
+        final String[] ids = { "default", "blue", "purple", "green", "dark", "pink", "orange" };
+        final String[] names = { "蓝紫渐变（默认）", "蓝色", "紫色", "绿色", "深色", "粉色", "橙色" };
+        final String[] choice = { launcherIcon == null || launcherIcon.length() == 0 ? "default" : launcherIcon };
+        int cur = 0;
+        for (int i = 0; i < ids.length; i++) {
+            if (ids[i].equals(choice[0])) { cur = i; break; }
+        }
+        new android.app.AlertDialog.Builder(this)
+                .setTitle("应用图标")
+                .setSingleChoiceItems(names, cur, (d, which) -> choice[0] = ids[which])
+                .setPositiveButton("应用", (d, w) -> {
+                    prefs().edit().putString("launcherIcon", choice[0]).apply();
+                    applyLauncherIcon(choice[0]);
+                    toastMsg("图标已切换，桌面可能需要几秒刷新");
+                    refreshStylePage();
                 })
                 .setNegativeButton("取消", null)
                 .show();
@@ -6532,6 +6586,7 @@ public class MainActivity extends Activity {
         thinkMode = prefs().getInt("thinkMode", 1);
         if (thinkMode < 0 || thinkMode > 3) { thinkMode = 1; }
         themeDark = prefs().getBoolean("themeDark", false);
+        launcherIcon = prefs().getString("launcherIcon", "default");
         steerWhenBusy = prefs().getBoolean("steerWhenBusy", true);
         showArchived = prefs().getBoolean("showArchived", false);
         collapsedGroups.clear();
