@@ -473,7 +473,8 @@ struct Index {
     this.errorText = '';
     this.scrollToBottom();
     try {
-      const result: SendResult = await this.api.send(this.currentSid, text, this.currentCwd, images, files);
+      const requestId = Date.now().toString() + '-' + Math.random().toString(36).substring(2);
+      const result: SendResult = await this.api.send(this.currentSid, text, this.currentCwd, images, files, requestId);
       if (result.sid !== undefined && result.sid.length > 0) {
         this.currentSid = result.sid;
         if (result.cwd !== undefined && result.cwd.length > 0) {

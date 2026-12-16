@@ -21,3 +21,6 @@ dist/
 .idea/
 Thumbs.db
 .DS_Store
+
+# Signing keys (never commit private keys)
+android/*.keystore

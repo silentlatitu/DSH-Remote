@@ -347,8 +347,6 @@ if (-not $remoteUrl -and (Test-Path $TunnelFile)) {
     try { $remoteUrl = ([string](Get-Content $TunnelFile -Raw -ErrorAction SilentlyContinue)).Trim() } catch { }
 }
 
-try { Set-Clipboard -Value $token } catch { }
-
 Write-Host ''
 Write-Host '============================================================' -ForegroundColor Green
 Write-Host ' DSH Remote 已启动' -ForegroundColor Green
@@ -364,7 +362,7 @@ Write-Host ''
 Write-Host '手机 App → 扫码连接：用手机 App 扫描电脑上打开的二维码，无需手动填地址和令牌。'
 Write-Host '扫码连接页面：http://127.0.0.1:8770/pair（仅本机电脑可打开）'
 Write-Host '手机 App → 手动连接：也可以填上面的服务器地址和访问令牌，测试连接后保存。'
-Write-Host '令牌已尝试复制到剪贴板；如果复制失败，请手动复制上面那行。'
+Write-Host '为降低令牌泄露风险，启动器不再自动把令牌写入剪贴板；可用扫码配对页或手动复制。'
 Write-Host '以后每次使用：双击 Start.bat；停止服务：双击 Stop.bat。'
 try { Start-Process 'http://127.0.0.1:8770/pair' } catch { }
 

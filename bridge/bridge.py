@@ -1426,6 +1426,7 @@ class Handler(BaseHTTPRequestHandler):
             mode = payload.get("mode") or "queue"
             images = payload.get("images") or []
             files = payload.get("files") or []
+            request_id = (payload.get("requestId") or "").strip() or None
             if not text.strip() and not images and not files:
                 self.send_json({"ok": False, "error": "empty"}, 400)
                 return
@@ -1457,10 +1458,10 @@ class Handler(BaseHTTPRequestHandler):
                     up = dshapi.upload_file(sid, f.get("name") or "file.bin", f.get("data") or "")
                     receipts.append({"receiptId": up["receiptId"]})
                 try:
-                    r = dshapi.prompt(sid, text, mode, images=images, files=receipts)
+                    r = dshapi.prompt(sid, text, mode, request_id=request_id, images=images, files=receipts)
                 except Exception:
                     if mode == "steer":
-                        r = dshapi.prompt(sid, text, "queue", images=images, files=receipts)
+                        r = dshapi.prompt(sid, text, "queue", request_id=request_id, images=images, files=receipts)
                     else:
                         raise
                 self.send_json({"ok": True, "sid": sid, "title": title, "cwd": cwd,

@@ -10,6 +10,7 @@ interface SendBody {
   cwd?: string;
   images?: ImagePayload[];
   files?: FilePayload[];
+  requestId?: string;
 }
 
 export function normalizeBaseUrl(raw: string): string {
@@ -104,7 +105,7 @@ export class ApiClient {
     return result;
   }
 
-  async send(sid: string, text: string, cwd: string, images: ImagePayload[] = [], files: FilePayload[] = []): Promise<SendResult> {
+  async send(sid: string, text: string, cwd: string, images: ImagePayload[] = [], files: FilePayload[] = [], requestId: string = ''): Promise<SendResult> {
     const body: SendBody = {
       text: text,
       mode: 'auto'
@@ -120,6 +121,9 @@ export class ApiClient {
     }
     if (files.length > 0) {
       body.files = files;
+    }
+    if (requestId.length > 0) {
+      body.requestId = requestId;
     }
     const raw = await this.postText('/api/dsh/send', JSON.stringify(body));
     const result = JSON.parse(raw) as SendResult;

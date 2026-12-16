@@ -2411,9 +2411,11 @@ public class MainActivity extends Activity {
             if (sid == null && currentSessionCwd != null && currentSessionCwd.length() > 0) {
                 cwdPart = ",\"cwd\":\"" + jsonEsc(currentSessionCwd) + "\"";
             }
+            String requestId = java.util.UUID.randomUUID().toString();
+            String requestPart = ",\"requestId\":\"" + jsonEsc(requestId) + "\"";
             String json = sid == null
-                    ? "{\"text\":\"" + jsonEsc(text) + "\"" + imgPart + presetPart + modelPart + modePart + cwdPart + "}"
-                    : "{\"sid\":\"" + jsonEsc(sid) + "\",\"text\":\"" + jsonEsc(text) + "\"" + imgPart + modePart + "}";
+                    ? "{\"text\":\"" + jsonEsc(text) + "\"" + imgPart + presetPart + modelPart + modePart + cwdPart + requestPart + "}"
+                    : "{\"sid\":\"" + jsonEsc(sid) + "\",\"text\":\"" + jsonEsc(text) + "\"" + imgPart + modePart + requestPart + "}";
             final String res = httpPost("/api/dsh/send", json);
             ui.post(() -> {
                 try {
@@ -2462,7 +2464,7 @@ public class MainActivity extends Activity {
             public void run() {
                 if (!autoRefresh || !chatOpen || sid == null || !sid.equals(currentSid)) { autoRefresh = false; return; }
                 ticks++;
-                if (ticks > 40) { autoRefresh = false; return; }
+                if (ticks > 2400) { autoRefresh = false; return; }
                 loadHistory(1);
                 ui.postDelayed(this, 1500);
             }
