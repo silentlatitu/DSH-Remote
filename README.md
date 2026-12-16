@@ -3,6 +3,7 @@
 一个不依赖 DSH 官方手机端插件的远程客户端：电脑上运行一个 Python bridge，安卓 App 通过局域网或 Cloudflare 隧道连接电脑上的 **DeepSeek Harness（DSH）桌面版**，和电脑共用同一个 DSH 会话。
 
 - 当前版本：**0.3.79**（Android versionCode 91）
+- 下载：GitHub Releases（推荐）：`https://github.com/silentlatitu/DSH-Remote/releases`
 - 电脑端：Windows 10/11 x64
 - 手机端：Android 7.0+
 - 已在 DSH 桌面版 `0.2.2-rc.5` 和 DSH NEXT `2.0.28-next` 上测试。
