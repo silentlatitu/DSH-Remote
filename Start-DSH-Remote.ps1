@@ -20,6 +20,7 @@ $TunnelFile = Join-Path $BridgeDir 'tunnel_url.txt'
 $ApkPath = Join-Path $AssetRoot 'android\DSHRemote-debug.apk'
 $RootApkPath = Join-Path $AssetRoot 'DSHRemote-debug.apk'
 $BridgeBase = 'http://127.0.0.1:8770'
+$CentralTokenFile = Join-Path $env:LOCALAPPDATA 'DSH-Remote\bridge-token.txt'
 
 function Ask-YesNo {
     param([string]$Prompt, [bool]$DefaultYes = $true)
@@ -136,8 +137,10 @@ function Find-Cloudflared {
 }
 
 function Get-Token {
-    if (Test-Path $TokenFile) {
-        try { return ([string](Get-Content $TokenFile -Raw -ErrorAction Stop)).Trim() } catch { }
+    foreach ($p in @($CentralTokenFile, $TokenFile)) {
+        if ($p -and (Test-Path $p)) {
+            try { return ([string](Get-Content $p -Raw -ErrorAction Stop)).Trim() } catch { }
+        }
     }
     return ''
 }

@@ -4,7 +4,7 @@
 
 - 目标平台：HarmonyOS NEXT（API 12 / 5.0.0 及以上）
 - 包名：`com.dsh.remote.harmony`
-- 版本：`0.3.76`（versionCode `300076`）
+- 版本：`0.3.77`（versionCode `300077`）
 - 最低 SDK：`compatibleSdkVersion: "5.0.0(12)"`
 - 当前交付：完整源码工程；**本机没有 DevEco Studio / HarmonyOS SDK，未在本机编译出 HAP**。
 

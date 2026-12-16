@@ -2,7 +2,7 @@
 
 一个不依赖 DSH 官方手机端插件的远程客户端：电脑上运行一个 Python bridge，安卓 App 通过局域网或 Cloudflare 隧道连接电脑上的 **DeepSeek Harness（DSH）桌面版**，和电脑共用同一个 DSH 会话。
 
-- 当前版本：**0.3.76**（Android versionCode 88）
+- 当前版本：**0.3.77**（Android versionCode 89）
 - 电脑端：Windows 10/11 x64
 - 手机端：Android 7.0+
 - 已在 DSH 桌面版 `0.2.2-rc.5` 和 DSH NEXT `2.0.28-next` 上测试。
@@ -108,6 +108,7 @@ python bridge.py
 - 本包不包含 `dsh-whale-widget` / `dshpet-dshwe` 等 DSH 插件及其素材；Android App 已移除小鲸鱼挂件功能。
 - `Stop.bat` 会结束 bridge 和 cloudflared，不会关闭 DSH 本身。
 - 从 0.3.75 起，公开 APK 使用独立发布签名，仓库不再包含 `debug.keystore`；0.3.74 及更早版本使用调试签名，安装 0.3.75 前需要先卸载旧版（签名变更，无法直接覆盖升级）。
+- 多份 bridge 副本（桌面发布包/项目目录/packaging）共用 `%LOCALAPPDATA%\DSH-Remote\bridge-token.txt` 里的同一个令牌，避免误判“bridge 未启动”。
 - 启动器不再自动把访问令牌写入剪贴板；请用扫码配对页或手动复制。
 - 手机发送消息会带 `requestId`，bridge 原样传给 DSH 的 `session/prompt`，避免网络超时重试时生成不同请求 ID 导致重复执行任务。
 - 局域网 HTTP 仍是明文传输，访问令牌拥有会话、文件、终端和电源等全部权限；在不可信网络请优先使用 HTTPS 隧道，并不要把二维码/令牌发给他人。
@@ -157,7 +158,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\android\build.ps1
 
 ## 七、版本与兼容性
 
-- Android APK 版本：0.3.76（versionCode 88），最低 Android 7.0（API 24）。
+- Android APK 版本：0.3.77（versionCode 89），最低 Android 7.0（API 24）。
 - bridge 面向 Windows 10/11，使用 Python 标准库；语音识别依赖 Windows System.Speech 和中文识别器。
 - bridge 通过本机 DSH 的 HTTP/WebSocket RPC 通信，DSH 重启后端口变化会自动探测。DSH 大版本升级后接口若变化，需要更新 `bridge\dshapi.py`。
 - 首次使用建议先在电脑上打开 DSH 登录并确认能正常对话，再用手机连接。
@@ -165,7 +166,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\android\build.ps1
 ## 八、C++ 源码与原生截屏
 
 - 电脑端：`cpp/pc/screencapture.cpp` 是实际使用的 C++ 截屏/枚举显示器助手，编译产物为 `bridge\dshnative.exe`。bridge 调用它生成 JPEG/PNG；如果该 exe 不存在，会自动回退到原来的 PowerShell 实现。重新编译：`powershell -NoProfile -ExecutionPolicy Bypass -File .\cpp\pc\build.ps1`。
-- 手机端：`cpp/android/screen_view.cpp` 是手机端投屏查看（取帧策略、解码、缩放/平移）的 C++ 对照源码，便于阅读；手机端实际执行文件仍是 `android\DSHRemote-debug.apk`（Java，0.3.76）。`cpp/README.md` 有详细说明。
+- 手机端：`cpp/android/screen_view.cpp` 是手机端投屏查看（取帧策略、解码、缩放/平移）的 C++ 对照源码，便于阅读；手机端实际执行文件仍是 `android\DSHRemote-debug.apk`（Java，0.3.77）。`cpp/README.md` 有详细说明。
 
 ## 九、HarmonyOS NEXT 手机端
 

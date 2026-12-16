@@ -6,7 +6,7 @@
 | 端 | 实际执行文件 | C++ 源码 | 说明 |
 | --- | --- | --- | --- |
 | 电脑 | `bridge\dshnative.exe` | `cpp\pc\screencapture.cpp` | 真实参与运行，bridge 优先调用它截屏/枚举显示器 |
-| 手机 | `android\DSHRemote-debug.apk` | `cpp\android\screen_view.cpp` | 对照参考实现，便于阅读；APK 本身仍是 Java（0.3.76） |
+| 手机 | `android\DSHRemote-debug.apk` | `cpp\android\screen_view.cpp` | 对照参考实现，便于阅读；APK 本身仍是 Java（0.3.77） |
 
 ## 电脑端 `pc/`
 

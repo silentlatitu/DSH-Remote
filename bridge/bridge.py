@@ -59,6 +59,10 @@ import dshstream  # noqa: E402
 import qrcodegen  # noqa: E402
 
 TOKEN_FILE = os.path.join(HERE, "bridge-token.txt")
+CENTRAL_TOKEN_DIR = os.path.join(
+    os.environ.get("LOCALAPPDATA") or os.path.join(os.path.expanduser("~"), "AppData", "Local"),
+    "DSH-Remote")
+CENTRAL_TOKEN_FILE = os.path.join(CENTRAL_TOKEN_DIR, "bridge-token.txt")
 
 
 def _find_dsh_exe():
@@ -219,12 +223,29 @@ def root_session(root):
 
 
 def load_token():
+    if os.path.exists(CENTRAL_TOKEN_FILE):
+        t = open(CENTRAL_TOKEN_FILE, "r", encoding="utf-8").read().strip()
+        if t:
+            return t
     if os.path.exists(TOKEN_FILE):
         t = open(TOKEN_FILE, "r", encoding="utf-8").read().strip()
         if t:
+            try:
+                os.makedirs(CENTRAL_TOKEN_DIR, exist_ok=True)
+                open(CENTRAL_TOKEN_FILE, "w", encoding="utf-8").write(t)
+            except Exception:
+                pass
             return t
     t = uuid.uuid4().hex[:16]
-    open(TOKEN_FILE, "w", encoding="utf-8").write(t)
+    try:
+        os.makedirs(CENTRAL_TOKEN_DIR, exist_ok=True)
+        open(CENTRAL_TOKEN_FILE, "w", encoding="utf-8").write(t)
+    except Exception:
+        pass
+    try:
+        open(TOKEN_FILE, "w", encoding="utf-8").write(t)
+    except Exception:
+        pass
     return t
 
 
