@@ -672,7 +672,9 @@ public class MainActivity extends Activity {
         streamThread = new Thread(() -> {
             HttpURLConnection c = null;
             try {
-                c = (HttpURLConnection) new URL(serverBase + "/api/dsh/stream?sid=" + sid).openConnection();
+                final String resolved = resolveEndpoint(serverBase);
+                final String urlBase = resolved != null ? resolved : serverBase;
+                c = (HttpURLConnection) new URL(urlBase + "/api/dsh/stream?sid=" + sid).openConnection();
                 c.setRequestProperty("X-Bridge-Token", serverToken);
                 c.setConnectTimeout(8000);
                 c.setReadTimeout(180000);
@@ -2399,7 +2401,15 @@ public class MainActivity extends Activity {
                 lastThinkIdx = i0;
             }
         }
-        for (int i = 0; i < chatMsgs.size(); i++) {
+        final int MAX_RENDER = 200;
+        final int startIdx = Math.max(0, chatMsgs.size() - MAX_RENDER);
+        if (startIdx > 0) {
+            TextView folded = tv("已折叠 " + startIdx + " 条更早消息（点按加载更早）", 13, BLUE);
+            folded.setPadding(0, dp(8), 0, dp(8));
+            folded.setOnClickListener(v -> loadEarlier());
+            chatList.addView(folded);
+        }
+        for (int i = startIdx; i < chatMsgs.size(); i++) {
             org.json.JSONObject m = chatMsgs.get(i);
             String role = m.optString("role");
             String text = m.optString("text");

@@ -8,7 +8,7 @@
 - Android APK（发布签名）：
   - 文件：`DSHRemote-debug.apk`、`android/DSHRemote-debug.apk`
   - 大小：570,462 字节
-  - SHA-256：`46EA98E6A1996E78C53FDE18C4E7F38CF8E8E0F0E8180E1FF66CF70DAD8FA18E`
+  - SHA-256：`AB6A16882865D04212C76DDDC21A85492E88D86B01C64FADB81A8F77D807F6F9`
 - 公开压缩包：`DSH-Remote-0.3.79-win-android-public.zip`
 
 > 0.3.75 起使用独立发布签名；0.3.74 及更早版本使用已泄漏的调试签名，从这些版本升级前需要先卸载旧版。0.3.75 → 0.3.79 可直接更新。
@@ -117,3 +117,4 @@ powershell -ExecutionPolicy Bypass -File .\sign-apk.ps1
 
 
 - 0.3.79 补充：Android 新增 NFC 一贴连接（读取 NDEF 配对标签或把当前连接写入可写标签）；清单增加 NFC 权限与 uses-feature。
+

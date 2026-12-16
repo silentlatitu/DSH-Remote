@@ -1,5 +1,5 @@
 DSH Remote 0.3.79 (Android versionCode 91)
-APK SHA-256: 46EA98E6A1996E78C53FDE18C4E7F38CF8E8E0F0E8180E1FF66CF70DAD8FA18E
+APK SHA-256: AB6A16882865D04212C76DDDC21A85492E88D86B01C64FADB81A8F77D807F6F9
 QR pairing: launcher opens local /pair page; Android scans a photo of the QR (ZXing); HarmonyOS uses Scan Kit.
 Security: release-signed APK (private key not in repo); debug.keystore removed; launcher does not copy token to clipboard.
 Idempotency: clients send requestId with /api/dsh/send; bridge forwards it to session/prompt.
@@ -9,6 +9,7 @@ App icon: blue-violet gradient + white speech bubble + DSH monogram (Android dra
 Icon customization: Android settings can switch among 7 color variants via activity-alias; Harmony ships app_icon_<color>.png variants for pre-build choice.
 Power actions self-contained: monitor off uses Win32 broadcast; hibernate uses shutdown /h; no desktop lnk/bat dependency.
 NFC pairing: Android can read an NDEF pairing tag (tap to connect) or write the current connection info to a writable tag.
+Performance: chat list renders the latest 200 messages with a fold row; stream connects through a probed healthy endpoint.
 Windows + Android release package
 No token, tunnel URL, chat data or DSH credentials are included.
 C++ sources: cpp/pc (native screenshot helper) + cpp/android (reference)
@@ -16,6 +17,8 @@ Android whale widget feature and its assets were removed.
 DSH plugins dsh-whale-widget / dshpet-dshwe are not included.
 Public repository build: freelane.py / OpenCode free-lane proxy is excluded.
 HarmonyOS NEXT ArkTS source is included under harmony/ (no prebuilt HAP; build in DevEco Studio).
+
+
 
 
 
