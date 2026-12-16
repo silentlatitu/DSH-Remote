@@ -1,0 +1,16 @@
+{
+  "string": [
+    {
+      "name": "module_desc",
+      "value": "DSH Remote HarmonyOS client"
+    },
+    {
+      "name": "EntryAbility_desc",
+      "value": "DSH Remote"
+    },
+    {
+      "name": "EntryAbility_label",
+      "value": "DSH Remote"
+    }
+  ]
+}

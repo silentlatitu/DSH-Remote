@@ -81,7 +81,7 @@ public class MainActivity extends Activity {
     final java.util.Set<String> collapsedGroups = new java.util.HashSet<>();
     java.util.List<String[]> lastSessionItems;
     final java.util.Map<String, String> fileRules = new java.util.HashMap<>();
-    String userName = "我";
+    String userName = "於洪列";
     int sysTop = 0;
     int sysBottom = 0;
     String pendingFileData = null;
@@ -155,6 +155,7 @@ public class MainActivity extends Activity {
     Runnable searchTask;
     static final int REQ_PICK_IMAGE = 1001;
     static final int REQ_CAPTURE_IMAGE = 1003;
+    static final int REQ_CAPTURE_QR = 1006;
     LinearLayout pendingImagesBox;
     final java.util.List<String[]> pendingImages = new java.util.ArrayList<>();
     TextView imageChipView;
@@ -187,7 +188,7 @@ public class MainActivity extends Activity {
                 }
             };
     final java.util.HashMap<String, Long> memeFailedAt = new java.util.HashMap<>();
-    String serverBase = "http://192.168.1.100:8770";
+    String serverBase = "http://192.168.1.6:8770";
     String serverToken = "";
     String connMode = "auto";        // auto / lan / remote / bt
     String serverBaseType = "lan";
@@ -851,6 +852,111 @@ public class MainActivity extends Activity {
         }
     }
 
+    void scanQrForPairing() {
+        try {
+            java.io.File f = CameraProvider.captureFile(this);
+            if (f.exists()) { f.delete(); }
+            android.net.Uri uri = CameraProvider.captureUri();
+            android.content.Intent i = new android.content.Intent(android.provider.MediaStore.ACTION_IMAGE_CAPTURE);
+            i.putExtra(android.provider.MediaStore.EXTRA_OUTPUT, uri);
+            i.addFlags(android.content.Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+                    | android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION);
+            i.setClipData(android.content.ClipData.newRawUri("qr", uri));
+            startActivityForResult(i, REQ_CAPTURE_QR);
+        } catch (Exception e) {
+            toastMsg("打不开相机：" + e.getMessage());
+        }
+    }
+
+    String decodeQrBitmap(Bitmap bm) {
+        if (bm == null) { return null; }
+        java.util.Map<com.google.zxing.DecodeHintType, Object> hints =
+                new java.util.HashMap<com.google.zxing.DecodeHintType, Object>();
+        hints.put(com.google.zxing.DecodeHintType.TRY_HARDER, Boolean.TRUE);
+        hints.put(com.google.zxing.DecodeHintType.POSSIBLE_FORMATS,
+                java.util.Collections.singletonList(com.google.zxing.BarcodeFormat.QR_CODE));
+        for (int deg = 0; deg < 360; deg += 90) {
+            Bitmap candidate = bm;
+            try {
+                if (deg != 0) {
+                    android.graphics.Matrix m = new android.graphics.Matrix();
+                    m.postRotate(deg);
+                    candidate = Bitmap.createBitmap(bm, 0, 0, bm.getWidth(), bm.getHeight(), m, true);
+                }
+                int w = candidate.getWidth();
+                int h = candidate.getHeight();
+                int[] pixels = new int[w * h];
+                candidate.getPixels(pixels, 0, w, 0, 0, w, h);
+                com.google.zxing.RGBLuminanceSource source =
+                        new com.google.zxing.RGBLuminanceSource(w, h, pixels);
+                com.google.zxing.BinaryBitmap binary =
+                        new com.google.zxing.BinaryBitmap(new com.google.zxing.common.HybridBinarizer(source));
+                com.google.zxing.MultiFormatReader reader = new com.google.zxing.MultiFormatReader();
+                reader.setHints(hints);
+                try {
+                    com.google.zxing.Result result = reader.decodeWithState(binary);
+                    if (result != null) { return result.getText(); }
+                } catch (Exception e) {
+                } finally {
+                    reader.reset();
+                }
+            } catch (Exception e) {
+            } finally {
+                if (candidate != null && candidate != bm) { candidate.recycle(); }
+            }
+        }
+        return null;
+    }
+
+    void handlePairPayload(String raw) {
+        if (raw == null || raw.trim().length() == 0) {
+            toastMsg("没有识别到二维码内容");
+            return;
+        }
+        try {
+            org.json.JSONObject o = new org.json.JSONObject(raw);
+            if (!"dsh-remote-pair".equals(o.optString("type", ""))) {
+                toastMsg("这个二维码不是 DSH Remote 配对码");
+                return;
+            }
+            String tok = o.optString("token", "").trim();
+            org.json.JSONArray arr = o.optJSONArray("servers");
+            if (tok.length() == 0 || arr == null || arr.length() == 0) {
+                toastMsg("配对二维码内容不完整");
+                return;
+            }
+            java.util.List<String> urls = new java.util.ArrayList<>();
+            for (int i = 0; i < arr.length(); i++) {
+                String u = normBase(arr.optString(i, ""));
+                if (u.length() > 0 && !urls.contains(u)) { urls.add(u); }
+            }
+            if (urls.isEmpty()) {
+                toastMsg("配对二维码没有可用服务器地址");
+                return;
+            }
+            String first = urls.get(0);
+            String remote = "";
+            for (int i = urls.size() - 1; i >= 0; i--) {
+                if (urls.get(i).startsWith("https://")) { remote = urls.get(i); break; }
+            }
+            if (remote.length() == 0 && urls.size() > 1 && !urls.get(1).equals(first)) {
+                remote = urls.get(1);
+            }
+            serverBase = first;
+            serverBaseType = first.startsWith("https://") ? "remote" : "lan";
+            remoteUrl = remote;
+            serverToken = tok;
+            connMode = "auto";
+            savePrefs();
+            hideKeyboard();
+            openConnection();
+            toastMsg("已填入配对信息，正在测试连接");
+            testConnection();
+        } catch (Exception e) {
+            toastMsg("二维码解析失败：" + e.getMessage());
+        }
+    }
+
     void setPendingImageBitmap(Bitmap bm) {
         if (bm == null) { return; }
         if (pendingImages.size() >= 9) { toastMsg("最多一次发送 9 张图片"); return; }
@@ -890,6 +996,19 @@ public class MainActivity extends Activity {
                 toastMsg("头像已更换");
             } catch (Exception e) {
                 toastMsg("换头像失败：" + e.getMessage());
+            }
+            return;
+        }
+        if (req == REQ_CAPTURE_QR) {
+            try {
+                java.io.File f = CameraProvider.captureFile(this);
+                if (!f.exists() || f.length() == 0) { toastMsg("没有拍到二维码"); return; }
+                Bitmap bm = BitmapFactory.decodeFile(f.getAbsolutePath());
+                String qr = decodeQrBitmap(bm);
+                if (qr == null) { toastMsg("没识别到二维码，请对准电脑屏幕重拍"); return; }
+                handlePairPayload(qr);
+            } catch (Exception e) {
+                toastMsg("二维码识别失败：" + e.getMessage());
             }
             return;
         }
@@ -4078,7 +4197,7 @@ public class MainActivity extends Activity {
             iv.setClipToOutline(true);
             avatarView = iv;
         } else {
-            String ch = (userName == null || userName.length() == 0) ? "我" : userName.substring(0, 1);
+            String ch = (userName == null || userName.length() == 0) ? "於" : userName.substring(0, 1);
             TextView avatar = tv(ch, 15, Color.WHITE);
             avatar.setGravity(Gravity.CENTER);
             avatar.setBackground(round(BLUE, 18));
@@ -4086,7 +4205,7 @@ public class MainActivity extends Activity {
         }
         user.addView(avatarView, new LinearLayout.LayoutParams(dp(36), dp(36)));
 
-        TextView name = tv("  " + (userName == null || userName.length() == 0 ? "我" : userName), 15, INK);
+        TextView name = tv("  " + (userName == null || userName.length() == 0 ? "於洪列" : userName), 15, INK);
         user.addView(name, new LinearLayout.LayoutParams(0, -2, 1f));
 
         TextView more = tv("设置", 13, MUTED);
@@ -5304,7 +5423,7 @@ public class MainActivity extends Activity {
         page.setPadding(dp(16), 0, dp(16), dp(24));
         addSection(page, "个人资料", new String[][] {
             { "头像", hasAvatar() ? "已自定义" : "默认" },
-            { "昵称", userName == null || userName.length() == 0 ? "我" : userName },
+            { "昵称", userName == null || userName.length() == 0 ? "於洪列" : userName },
         });
         addSection(page, "界面", new String[][] {
             { "界面风格", themeDark ? "深色" : "浅色" },
@@ -5393,7 +5512,7 @@ public class MainActivity extends Activity {
                 .setView(e)
                 .setPositiveButton("保存", (d, w) -> {
                     String v = e.getText().toString().trim();
-                    if (v.length() == 0) { v = "我"; }
+                    if (v.length() == 0) { v = "於洪列"; }
                     userName = v;
                     prefs().edit().putString("userName", userName).apply();
                     refreshDrawer();
@@ -5707,7 +5826,7 @@ public class MainActivity extends Activity {
     void showWakeMacDialog() {
         final EditText e = new EditText(this);
         e.setText(wolMac);
-        e.setHint("例如 AA-BB-CC-DD-EE-FF");
+        e.setHint("例如 A8-74-84-72-9D-F8");
         new android.app.AlertDialog.Builder(this)
                 .setTitle("电脑有线网卡 MAC 地址")
                 .setView(e)
@@ -5738,7 +5857,7 @@ public class MainActivity extends Activity {
     void sendWol(String macStr) {
         final byte[] mac = parseMac(macStr);
         if (mac == null) {
-            toastMsg("MAC 格式不对，例如 AA-BB-CC-DD-EE-FF");
+            toastMsg("MAC 格式不对，例如 A8-74-84-72-9D-F8");
             return;
         }
         new Thread(() -> {
@@ -6429,7 +6548,7 @@ public class MainActivity extends Activity {
                 fileRules.put(fk, fr.optString(fk));
             }
         } catch (Exception e) { }
-        userName = prefs().getString("userName", "我");
+        userName = prefs().getString("userName", "於洪列");
         applyThemeColors();
         lastProvider = prefs().getString("lastProvider", "");
         lastModel = prefs().getString("lastModel", "");
@@ -7181,6 +7300,15 @@ public class MainActivity extends Activity {
         connSettingsStatus.setPadding(0, dp(4), 0, 0);
         body.addView(connSettingsStatus);
 
+        TextView scanQr = tv("扫码连接（拍电脑屏幕上的二维码）", 14, Color.WHITE);
+        scanQr.setGravity(Gravity.CENTER);
+        scanQr.setBackground(round(BLUE, 14));
+        scanQr.setPadding(0, dp(12), 0, dp(12));
+        scanQr.setOnClickListener(v -> scanQrForPairing());
+        LinearLayout.LayoutParams qlp = new LinearLayout.LayoutParams(-1, -2);
+        qlp.topMargin = dp(12);
+        body.addView(scanQr, qlp);
+
         body.addView(tv("连接方式", 13, MUTED));
         LinearLayout modeRow = new LinearLayout(this);
         modeRow.setOrientation(LinearLayout.HORIZONTAL);
@@ -7335,7 +7463,10 @@ public class MainActivity extends Activity {
         test.setOnClickListener(v -> testConnection());
         body.addView(test);
 
-        content.addView(body, new LinearLayout.LayoutParams(-1, -2));
+        ScrollView scroll = new ScrollView(this);
+        scroll.setFillViewport(true);
+        scroll.addView(body, new ScrollView.LayoutParams(-1, -2));
+        content.addView(scroll, new LinearLayout.LayoutParams(-1, -1));
     }
 
     void openFun() {

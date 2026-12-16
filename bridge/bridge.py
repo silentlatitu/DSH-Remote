@@ -35,6 +35,8 @@
 """
 import base64
 import hashlib
+import html
+import ipaddress
 import json
 import mimetypes
 import os
@@ -54,6 +56,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 import dshapi  # noqa: E402
 import dshstream  # noqa: E402
+import qrcodegen  # noqa: E402
 
 TOKEN_FILE = os.path.join(HERE, "bridge-token.txt")
 
@@ -221,6 +224,29 @@ def load_token():
 
 
 TOKEN = load_token()
+
+
+def detect_client_platform(headers):
+    """Identify the connecting client platform for /api/ping diagnostics.
+
+    This is read-only: it does not change routing or any existing behavior.
+    Explicit X-DSH-Client wins; otherwise fall back to User-Agent.
+    """
+    explicit = str(headers.get("X-DSH-Client") or "").strip().lower()
+    if explicit in ("harmony", "harmonyos"):
+        return "harmony"
+    if explicit in ("android", "linux", "windows"):
+        return explicit
+    ua = str(headers.get("User-Agent") or "").lower()
+    if "harmonyos" in ua or "arkts" in ua or "harmony" in ua:
+        return "harmony"
+    if "android" in ua or "dalvik" in ua:
+        return "android"
+    if "windows" in ua:
+        return "windows"
+    if "linux" in ua:
+        return "linux"
+    return "unknown"
 _shot_lock = threading.Lock()
 _shot_cache = {"at": 0.0}
 
@@ -372,6 +398,95 @@ def local_endpoints():
     if remote and all(x.get("url") != remote for x in items):
         items.append({"type": "remote", "label": "Cloudflare Tunnel", "url": remote, "name": "cloudflared"})
     return items
+
+
+def make_pair_payload():
+    servers = []
+    for item in local_endpoints():
+        url = str(item.get("url") or "").rstrip("/")
+        if not url:
+            continue
+        host = urlparse(url).hostname or ""
+        if host in ("127.0.0.1", "localhost", "::1"):
+            continue
+        if url not in servers:
+            servers.append(url)
+    return {"type": "dsh-remote-pair", "v": 1, "token": TOKEN, "servers": servers}
+
+
+def make_qr_svg(text, border=4):
+    try:
+        qr = qrcodegen.QrCode.encode_text(text, qrcodegen.QrCode.Ecc.MEDIUM)
+    except Exception:
+        return ""
+    size = qr.get_size()
+    dim = size + border * 2
+    parts = [
+        '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 %d %d" shape-rendering="crispEdges">' % (dim, dim),
+        '<rect width="100%%" height="100%%" fill="#ffffff"/>',
+        '<g fill="#000000">',
+    ]
+    for y in range(size):
+        for x in range(size):
+            if qr.get_module(x, y):
+                parts.append('<rect x="%d" y="%d" width="1" height="1"/>' % (x + border, y + border))
+    parts.append("</g></svg>")
+    return "".join(parts)
+
+
+def pairing_page_html():
+    payload = make_pair_payload()
+    payload_text = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+    svg = make_qr_svg(payload_text)
+    servers = "".join("<li><code>%s</code></li>" % html.escape(u) for u in payload["servers"]) or "<li>（未发现可用地址）</li>"
+    token = html.escape(str(payload["token"]))
+    payload_attr = html.escape(payload_text, quote=True)
+    qr_html = svg if svg else "<p>二维码生成失败，请复制下方连接信息。</p>"
+    return """<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>DSH Remote 扫码连接</title>
+<style>
+body{margin:0;background:#f4f6fa;color:#111827;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI","Microsoft YaHei",sans-serif}
+.wrap{max-width:620px;margin:0 auto;padding:28px 20px}
+h1{font-size:24px;margin:0 0 10px}
+h2{font-size:15px;margin:20px 0 8px}
+p{line-height:1.6;color:#4b5563;font-size:14px}
+.card{background:#fff;border-radius:16px;padding:22px;box-shadow:0 8px 28px rgba(0,0,0,.06)}
+.qr{background:#fff;border:1px solid #e5e7eb;border-radius:14px;padding:14px;margin:16px auto;width:min(80vw,340px)}
+.qr svg{display:block;width:100%%;height:auto}
+ul{padding-left:20px;margin:6px 0}
+code{background:#f3f4f6;border-radius:6px;padding:2px 5px;word-break:break-all;font-size:12px}
+.buttons{display:flex;gap:10px;flex-wrap:wrap;margin-top:14px}
+button{border:0;border-radius:10px;padding:10px 14px;background:#2563eb;color:#fff;font-size:14px;cursor:pointer}
+button.secondary{background:#e8eef9;color:#2563eb}
+.note{font-size:12px;color:#9ca3af;margin-top:14px}
+details{margin-top:14px;background:#f9fafb;border-radius:10px;padding:10px 12px}
+summary{cursor:pointer;color:#2563eb;font-size:13px}
+</style></head><body><div class="wrap">
+<h1>DSH Remote 扫码连接</h1>
+<p>用手机 DSH Remote 的“扫码连接”扫描下方二维码。二维码包含电脑地址和访问令牌，请勿截图分享给他人。</p>
+<div class="qr">%s</div>
+<h2>可用连接地址</h2>
+<ul>%s</ul>
+<div class="buttons">
+<button data-value="%s" onclick="copyValue(this,'token')">复制令牌</button>
+<button class="secondary" data-value="%s" onclick="copyValue(this,'payload')">复制二维码内容</button>
+</div>
+<details><summary>手动连接信息</summary>
+<p>令牌：<code id="token">%s</code></p>
+<p>二维码内容：<code>%s</code></p>
+</details>
+<p class="note">此页面仅允许在这台电脑上通过 127.0.0.1 / localhost 打开；手机无法直接访问本页面。</p>
+</div>
+<script>
+function copyValue(el, kind){
+  var text = el.getAttribute('data-value') || '';
+  if (navigator.clipboard && navigator.clipboard.writeText) {
+    navigator.clipboard.writeText(text).then(function(){ alert(kind === 'token' ? '令牌已复制' : '二维码内容已复制'); },
+      function(){ alert('复制失败，请手动选择文本复制'); });
+  } else { alert('当前浏览器不支持自动复制，请展开“手动连接信息”复制'); }
+}
+</script></body></html>""" % (qr_html, servers, html.escape(str(payload["token"]), quote=True), payload_attr, token, html.escape(payload_text))
 
 
 def send_wol(mac, broadcast=None):
@@ -799,6 +914,25 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
+    def pair_allowed(self):
+        host = self.headers.get("Host") or ""
+        try:
+            hostname = urlparse("http://" + host).hostname
+            addr = self.client_address[0] if self.client_address else ""
+            return (hostname in ("127.0.0.1", "localhost", "::1")
+                    and ipaddress.ip_address(addr).is_loopback)
+        except Exception:
+            return False
+
+    def send_pair_page(self):
+        body = pairing_page_html().encode("utf-8")
+        self.send_response(200)
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        self.wfile.write(body)
+
     def authorized(self, query):
         tok = self.headers.get("X-Bridge-Token") or query.get("t", [""])[0]
         if tok != TOKEN:
@@ -809,10 +943,17 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         url = urlparse(self.path)
         query = parse_qs(url.query)
+        if url.path == "/pair":
+            if not self.pair_allowed():
+                self.send_json({"ok": False, "error": "forbidden"}, 403)
+                return
+            self.send_pair_page()
+            return
         if not self.authorized(query):
             return
         if url.path == "/api/ping":
-            self.send_json({"ok": True, "time": int(time.time()), "host": os.environ.get("COMPUTERNAME", "")})
+            self.send_json({"ok": True, "time": int(time.time()), "host": os.environ.get("COMPUTERNAME", ""),
+                            "clientPlatform": detect_client_platform(self.headers)})
         elif url.path == "/api/status":
             pid = dsh_pid()
             self.send_json({"ok": True, "dshRunning": pid is not None, "dshPid": pid,

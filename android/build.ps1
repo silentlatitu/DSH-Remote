@@ -1,4 +1,4 @@
-﻿$ErrorActionPreference = 'Stop'
+$ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $MyInvocation.MyCommand.Path
 $sdk = $env:ANDROID_HOME
 if (-not $sdk) { $sdk = $env:ANDROID_SDK_ROOT }
@@ -33,6 +33,8 @@ $javacCmd = Get-Command javac.exe -ErrorAction SilentlyContinue
 $javac = if ($javacCmd) { $javacCmd.Source } elseif ($env:JAVA_HOME) { Join-Path $env:JAVA_HOME 'bin\javac.exe' } else { '' }
 if (-not $javac -or -not (Test-Path $javac)) { throw '未找到 javac。请安装 JDK 17+ 并设置 JAVA_HOME 或 PATH。' }
 $keytool = Join-Path (Split-Path $javac) 'keytool.exe'
+$zxing = Join-Path $root 'libs\zxing-core-3.5.3.jar'
+if (-not (Test-Path $zxing)) { throw "缺少 ZXing core：$zxing" }
 $build = Join-Path $root 'build'
 $gen   = Join-Path $build 'gen'
 $cls   = Join-Path $build 'classes'
@@ -49,12 +51,12 @@ if ($LASTEXITCODE -ne 0) { throw 'aapt2 link failed' }
 Write-Host '[2/6] javac'
 $srcs = @(Get-ChildItem (Join-Path $root 'java') -Recurse -Filter *.java | ForEach-Object FullName)
 $srcs += @(Get-ChildItem $gen -Recurse -Filter *.java | ForEach-Object FullName)
-& $javac -source 17 -target 17 -encoding UTF-8 -classpath $jar -d $cls @srcs
+& $javac -source 17 -target 17 -encoding UTF-8 -classpath "$jar;$zxing" -d $cls @srcs
 if ($LASTEXITCODE -ne 0) { throw 'javac failed' }
 
 Write-Host '[3/6] d8'
 $classFiles = @(Get-ChildItem $cls -Recurse -Filter *.class | ForEach-Object FullName)
-& (Join-Path $bt 'd8.bat') --lib $jar --min-api 24 --output $dex @classFiles
+& (Join-Path $bt 'd8.bat') --lib $jar --min-api 24 --output $dex @classFiles $zxing
 if ($LASTEXITCODE -ne 0) { throw 'd8 failed' }
 
 Write-Host '[4/6] 打包 dex 进 apk'

@@ -2,8 +2,6 @@
 
 一个不依赖 DSH 官方手机端插件的远程客户端：电脑上运行一个 Python bridge，安卓 App 通过局域网或 Cloudflare 隧道连接电脑上的 **DeepSeek Harness（DSH）桌面版**，和电脑共用同一个 DSH 会话。
 
-*此软件非官方**此软件由ai生成*
-
 - 当前版本：**0.3.73**（Android versionCode 85）
 - 电脑端：Windows 10/11 x64
 - 手机端：Android 7.0+
@@ -23,6 +21,7 @@ bridge/                       电脑端 bridge（bridge.py / dshapi.py / dshstre
 android/                      安卓源码 + build.ps1 + debug.keystore + APK
 cpp/                          C++ 源码（电脑端 + 手机端对照，见 cpp/README.md）
 vscode-ext/                   可选 VS Code 插件源码
+harmony/                      纯血鸿蒙 HarmonyOS NEXT（ArkTS）手机端源码（见 harmony/README.md）
 ```
 
 > 压缩包里**不包含**任何人的访问令牌、Cloudflare 隧道地址、聊天记录、DSH 账号凭据或个人文件。第一次启动时会自动生成新的访问令牌。
@@ -43,7 +42,7 @@ vscode-ext/                   可选 VS Code 插件源码
 4. **Android APK**
    - APK 已随包附带，**运行不需要 Android SDK/JDK**。
    - 如果电脑检测到 `adb` 且连着安卓设备，会询问是否直接安装 APK。
-5. 启动 DSH（如果没在运行）和 bridge，生成/读取访问令牌，等待隧道地址，打印手机连接信息。
+5. 启动 DSH（如果没在运行）和 bridge，生成/读取访问令牌，等待隧道地址，打印手机连接信息，并自动打开本机扫码配对页 `http://127.0.0.1:8770/pair`。
 
 不想启动、只想查看当前环境状态：
 
@@ -76,8 +75,8 @@ python bridge.py
    - 手机浏览器下载 APK 的地址（局域网和远程各一条）
 3. 手机上也可以直接打开启动器打印的 `/api/apk?t=令牌` 地址下载 APK。
 4. 打开 App → 连接设置：
-   - 服务器地址填上面的局域网地址或远程地址；
-   - 访问令牌填启动器显示的令牌；
+   - 推荐：点「扫码连接（拍电脑屏幕上的二维码）」，拍摄电脑上自动打开的 `http://127.0.0.1:8770/pair` 页面二维码，自动填入地址和令牌；
+   - 也可以手动填：服务器地址填上面的局域网地址或远程地址，访问令牌填启动器显示的令牌；
    - 先「测试连接」，成功后保存。
 5. 连接后打开/新建 DSH 会话即可。会话、模型、权限都来自电脑端的 DSH，手机只是一个远程窗口。
 
@@ -154,7 +153,24 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\android\build.ps1
 - 电脑端：`cpp/pc/screencapture.cpp` 是实际使用的 C++ 截屏/枚举显示器助手，编译产物为 `bridge\dshnative.exe`。bridge 调用它生成 JPEG/PNG；如果该 exe 不存在，会自动回退到原来的 PowerShell 实现。重新编译：`powershell -NoProfile -ExecutionPolicy Bypass -File .\cpp\pc\build.ps1`。
 - 手机端：`cpp/android/screen_view.cpp` 是手机端投屏查看（取帧策略、解码、缩放/平移）的 C++ 对照源码，便于阅读；手机端实际执行文件仍是 `android\DSHRemote-debug.apk`（Java，0.3.73，未改）。`cpp/README.md` 有详细说明。
 
-## 九、License 与声明
+## 九、HarmonyOS NEXT 手机端
+
+`harmony/` 是纯血鸿蒙 HarmonyOS NEXT 的 ArkTS/ArkUI 客户端，复用同一个 Windows bridge，不使用 Android APK。
+
+- 目前是**第一版核心功能**：连接设置、会话列表/搜索、打开会话、历史消息、发送/新建会话、相册图片/文件附件、SSE 实时思考/文本/工具状态、停止生成、会话统计/生成文件/会话轨迹、模型/权限切换、重命名/置顶/归档、会话 Markdown 复制、长按消息复制、电脑投屏、虚拟鼠标/键盘、电脑文件浏览、电脑终端、电脑电源（锁定/显示器/休眠/关机/重启/WOL）、插件管理。
+- 扫码连接：启动器会打开本机 `http://127.0.0.1:8770/pair` 二维码页；手机 App 设置页点“扫码连接”即可自动填入地址/令牌。该页面仅允许本机 localhost 访问，二维码包含令牌，请勿外传。
+- 暂未移植：语音、会话系统分享/引用、娱乐/设置页等；详见 `harmony/README.md`。
+- 纯血 HarmonyOS NEXT（不兼容 Android APK）才用本工程；**混血鸿蒙（HarmonyOS 2/3/4）直接安装 Android APK**。
+- 源码已提供，但当前构建机没有 DevEco Studio / HarmonyOS SDK，因此**没有产出 HAP**。请在 DevEco Studio 5.0+ 打开 `harmony/`，配置 API 12+ 与签名后 Run/Build Hap。
+- 本工程不包含鲸鱼插件/素材，也不包含 `freelane.py`。
+
+### 同一个 Windows 程序，平台区分由客户端包决定
+
+- Windows 端始终只有**这一份 bridge 程序**，不按手机平台拆成多个 Windows 程序；Android、HarmonyOS NEXT 及后续平台共用同一套 HTTP/SSE 接口。
+- 平台区分在客户端侧完成：Android 安装 `DSHRemote-debug.apk`，纯血 HarmonyOS NEXT 使用 `harmony/` 构建 HAP；Linux 手机目前没有独立客户端包，但 bridge 协议本身不依赖 Windows。
+- 同一个 bridge 的 `/api/ping` 会返回 `clientPlatform`：优先读取 `X-DSH-Client`，否则看 `User-Agent`。Harmony 客户端请求已带 `X-DSH-Client: harmony`；Android APK 默认 UA 中的 `Dalvik/Android` 会识别为 `android`；Linux 客户端可带 `X-DSH-Client: linux` 或让 UA 含 `Linux`。该字段只用于识别/诊断，不改变原有接口行为；更新后需重启 bridge 生效。
+
+## 十、License 与声明
 
 - 本项目自有代码采用 **MIT License**，详见 [LICENSE](LICENSE)。
 - 第三方组件：`cpp/android/third_party/stb/stb_image.h`、`stb_image_write.h` 为 STB 公共领域/MIT 许可，详见各自文件头；`THIRD-PARTY-NOTICES.md` 汇总说明。

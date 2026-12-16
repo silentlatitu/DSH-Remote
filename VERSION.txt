@@ -1,8 +1,10 @@
 DSH Remote 0.3.73 (Android versionCode 85)
-APK SHA-256: 30320B59659B78DB56ECFDCA6FDAB2E0983E5F671DCFAAA2FAC608FF7EBF8D47
+APK SHA-256: B52F08414BF370DE5AC9D2FEF1E67E4C1843D3E5449027A16EAC8D08FFA35C2E
+QR pairing: launcher opens local /pair page; Android scans a photo of the QR (ZXing); HarmonyOS uses Scan Kit.
 Windows + Android release package
 No token, tunnel URL, chat data or DSH credentials are included.
 C++ sources: cpp/pc (native screenshot helper) + cpp/android (reference)
 Android whale widget feature and its assets were removed.
 DSH plugins dsh-whale-widget / dshpet-dshwe are not included.
 Public repository build: freelane.py / OpenCode free-lane proxy is excluded.
+HarmonyOS NEXT ArkTS source is included under harmony/ (no prebuilt HAP; build in DevEco Studio).

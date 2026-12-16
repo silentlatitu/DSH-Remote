@@ -1,0 +1,23 @@
+# Runtime secrets and local-only state (never commit)
+bridge/bridge-token.txt
+bridge/tunnel_url.txt
+bridge/file_roots.json
+bridge/cloudflared.exe
+bridge/*.log
+bridge/bridge.out.log
+bridge/bridge.err.log
+bridge/__pycache__/
+__pycache__/
+*.pyc
+
+# Build outputs / local release staging
+android/build/
+android/DSHRemote-debug.apk.idsig
+dist/
+*.idsig
+
+# Editor / OS
+.vs/
+.idea/
+Thumbs.db
+.DS_Store
