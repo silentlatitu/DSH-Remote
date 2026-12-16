@@ -2,7 +2,7 @@
 
 一个不依赖 DSH 官方手机端插件的远程客户端：电脑上运行一个 Python bridge，安卓 App 通过局域网或 Cloudflare 隧道连接电脑上的 **DeepSeek Harness（DSH）桌面版**，和电脑共用同一个 DSH 会话。
 
-- 当前版本：**0.3.78**（Android versionCode 90）
+- 当前版本：**0.3.79**（Android versionCode 91）
 - 电脑端：Windows 10/11 x64
 - 手机端：Android 7.0+
 - 已在 DSH 桌面版 `0.2.2-rc.5` 和 DSH NEXT `2.0.28-next` 上测试。
@@ -158,7 +158,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\android\build.ps1
 
 ## 七、版本与兼容性
 
-- Android APK 版本：0.3.78（versionCode 90），最低 Android 7.0（API 24）。
+- Android APK 版本：0.3.79（versionCode 91），最低 Android 7.0（API 24）。
 - bridge 面向 Windows 10/11，使用 Python 标准库；语音识别依赖 Windows System.Speech 和中文识别器。
 - bridge 通过本机 DSH 的 HTTP/WebSocket RPC 通信，DSH 重启后端口变化会自动探测。DSH 大版本升级后接口若变化，需要更新 `bridge\dshapi.py`。
 - 首次使用建议先在电脑上打开 DSH 登录并确认能正常对话，再用手机连接。
@@ -166,7 +166,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\android\build.ps1
 ## 八、C++ 源码与原生截屏
 
 - 电脑端：`cpp/pc/screencapture.cpp` 是实际使用的 C++ 截屏/枚举显示器助手，编译产物为 `bridge\dshnative.exe`。bridge 调用它生成 JPEG/PNG；如果该 exe 不存在，会自动回退到原来的 PowerShell 实现。重新编译：`powershell -NoProfile -ExecutionPolicy Bypass -File .\cpp\pc\build.ps1`。
-- 手机端：`cpp/android/screen_view.cpp` 是手机端投屏查看（取帧策略、解码、缩放/平移）的 C++ 对照源码，便于阅读；手机端实际执行文件仍是 `android\DSHRemote-debug.apk`（Java，0.3.78）。`cpp/README.md` 有详细说明。
+- 手机端：`cpp/android/screen_view.cpp` 是手机端投屏查看（取帧策略、解码、缩放/平移）的 C++ 对照源码，便于阅读；手机端实际执行文件仍是 `android\DSHRemote-debug.apk`（Java，0.3.79）。`cpp/README.md` 有详细说明。
 
 ## 九、HarmonyOS NEXT 手机端
 
@@ -174,6 +174,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\android\build.ps1
 
 - 目前是**第一版核心功能**：连接设置、会话列表/搜索、打开会话、历史消息、发送/新建会话、相册图片/文件附件、SSE 实时思考/文本/工具状态、停止生成、会话统计/生成文件/会话轨迹、模型/权限切换、重命名/置顶/归档、会话 Markdown 复制、长按消息复制、电脑投屏、虚拟鼠标/键盘、电脑文件浏览、电脑终端、电脑电源（锁定/显示器/休眠/关机/重启/WOL）、插件管理。
 - 扫码连接：启动器会打开本机 `http://127.0.0.1:8770/pair` 二维码页；手机 App 设置页点“扫码连接”即可自动填入地址/令牌。该页面仅允许本机 localhost 访问，二维码包含令牌，请勿外传。
+- NFC 一贴连接：Android 连接设置页可“读取标签并连接”，也可以把当前连接信息写入可写的 NFC 标签，之后一贴即连。
 - 暂未移植：语音、会话系统分享/引用、娱乐/设置页等；详见 `harmony/README.md`。
 - 纯血 HarmonyOS NEXT（不兼容 Android APK）才用本工程；**混血鸿蒙（HarmonyOS 2/3/4）直接安装 Android APK**。
 - 源码已提供，但当前构建机没有 DevEco Studio / HarmonyOS SDK，因此**没有产出 HAP**。请在 DevEco Studio 5.0+ 打开 `harmony/`，配置 API 12+ 与签名后 Run/Build Hap。
@@ -193,4 +194,5 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\android\build.ps1
 - 公开仓库版**不包含** `freelane.py`（OpenCode 免费通道代理）；如需接入其他模型，请在 DSH 中自行配置。
 - 本项目与 DeepSeek / DeepSeek Harness 官方无隶属或背书关系；“DeepSeek”“DeepSeek Harness”归其权利人所有。使用本软件产生的账号、服务条款与合规责任由使用者自行承担。
 - 本软件提供远程命令、文件访问、投屏等能力，请仅用于自己控制的设备，并妥善保管访问令牌。
+
 

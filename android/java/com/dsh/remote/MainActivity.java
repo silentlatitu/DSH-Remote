@@ -300,6 +300,11 @@ public class MainActivity extends Activity {
     }
 
     @Override
+    protected void onPause() {
+        super.onPause();
+        stopNfcReader();
+    }
+
     protected void onDestroy() {
         if (isFinishing()) {
             // 用户退出 App：通知电脑端清理 App 使用期间拉起的临时 shell 进程树
@@ -913,19 +918,19 @@ public class MainActivity extends Activity {
 
     void handlePairPayload(String raw) {
         if (raw == null || raw.trim().length() == 0) {
-            toastMsg("没有识别到二维码内容");
+            toastMsg("没有识别到配对内容");
             return;
         }
         try {
             org.json.JSONObject o = new org.json.JSONObject(raw);
             if (!"dsh-remote-pair".equals(o.optString("type", ""))) {
-                toastMsg("这个二维码不是 DSH Remote 配对码");
+                toastMsg("这不是 DSH Remote 配对内容");
                 return;
             }
             String tok = o.optString("token", "").trim();
             org.json.JSONArray arr = o.optJSONArray("servers");
             if (tok.length() == 0 || arr == null || arr.length() == 0) {
-                toastMsg("配对二维码内容不完整");
+                toastMsg("配对内容不完整");
                 return;
             }
             java.util.List<String> urls = new java.util.ArrayList<>();
@@ -956,7 +961,146 @@ public class MainActivity extends Activity {
             toastMsg("已填入配对信息，正在测试连接");
             testConnection();
         } catch (Exception e) {
-            toastMsg("二维码解析失败：" + e.getMessage());
+            toastMsg("配对内容解析失败：" + e.getMessage());
+        }
+    }
+
+    // ---------- NFC 一贴连接（读取/写入 NDEF 标签） ----------
+    boolean nfcWriteMode = false;
+
+    void showNfcMenu() {
+        new android.app.AlertDialog.Builder(this)
+                .setTitle("NFC 一贴连接")
+                .setItems(new String[]{ "读取标签并连接", "把当前连接写入标签" }, (d, which) -> {
+                    if (which == 0) { startNfcReader(false); } else { startNfcReader(true); }
+                })
+                .setNegativeButton("取消", null)
+                .show();
+    }
+
+    String buildPairJson() {
+        try {
+            org.json.JSONArray servers = new org.json.JSONArray();
+            String base = normBase(serverBase);
+            if (base.length() > 0) { servers.put(base); }
+            String rem = normBase(remoteUrl);
+            if (rem.length() > 0 && !rem.equals(base)) { servers.put(rem); }
+            org.json.JSONObject o = new org.json.JSONObject();
+            o.put("type", "dsh-remote-pair");
+            o.put("v", 1);
+            o.put("token", serverToken == null ? "" : serverToken);
+            o.put("servers", servers);
+            return o.toString();
+        } catch (Exception e) {
+            return null;
+        }
+    }
+
+    void startNfcReader(boolean writeMode) {
+        android.nfc.NfcAdapter adapter = android.nfc.NfcAdapter.getDefaultAdapter(this);
+        if (adapter == null) {
+            toastMsg("这台手机不支持 NFC");
+            return;
+        }
+        if (writeMode && (serverBase == null || serverBase.trim().length() == 0
+                || serverToken == null || serverToken.trim().length() == 0)) {
+            toastMsg("请先连接电脑，再把连接信息写入标签");
+            return;
+        }
+        nfcWriteMode = writeMode;
+        adapter.enableReaderMode(this, new android.nfc.NfcAdapter.ReaderCallback() {
+            @Override
+            public void onTagDiscovered(android.nfc.Tag tag) {
+                onNfcTag(tag);
+            }
+        }, android.nfc.NfcAdapter.FLAG_READER_NFC_A | android.nfc.NfcAdapter.FLAG_READER_NFC_B
+                | android.nfc.NfcAdapter.FLAG_READER_NFC_F | android.nfc.NfcAdapter.FLAG_READER_NFC_V, null);
+        toastMsg(writeMode ? "请把可写的 NFC 标签贴到手机背部" : "请把 DSH Remote 配对标签贴到手机背部");
+    }
+
+    void stopNfcReader() {
+        try {
+            android.nfc.NfcAdapter adapter = android.nfc.NfcAdapter.getDefaultAdapter(this);
+            if (adapter != null) { adapter.disableReaderMode(this); }
+        } catch (Exception e) { }
+    }
+
+    void onNfcTag(android.nfc.Tag tag) {
+        if (nfcWriteMode) {
+            writePairToTag(tag);
+        } else {
+            readPairFromTag(tag);
+        }
+    }
+
+    void readPairFromTag(android.nfc.Tag tag) {
+        try {
+            android.nfc.tech.Ndef ndef = android.nfc.tech.Ndef.get(tag);
+            String json = null;
+            if (ndef != null) {
+                ndef.connect();
+                android.nfc.NdefMessage msg = ndef.getNdefMessage();
+                if (msg != null) {
+                    for (android.nfc.NdefRecord rec : msg.getRecords()) {
+                        String type = new String(rec.getType(), "US-ASCII");
+                        if (rec.getTnf() == android.nfc.NdefRecord.TNF_MIME_MEDIA
+                                && "application/dsh-remote.pair".equals(type)) {
+                            json = new String(rec.getPayload(), "UTF-8");
+                            break;
+                        }
+                        if (rec.getTnf() == android.nfc.NdefRecord.TNF_WELL_KNOWN
+                                && java.util.Arrays.equals(rec.getType(), android.nfc.NdefRecord.RTD_TEXT)) {
+                            json = new String(rec.getPayload(), "UTF-8").substring(3);
+                            break;
+                        }
+                    }
+                }
+                ndef.close();
+            }
+            stopNfcReader();
+            if (json == null || json.trim().length() == 0) {
+                toastMsg("这个标签里没有 DSH Remote 配对信息");
+                return;
+            }
+            handlePairPayload(json);
+        } catch (Exception e) {
+            stopNfcReader();
+            toastMsg("读取 NFC 标签失败：" + e.getMessage());
+        }
+    }
+
+    void writePairToTag(android.nfc.Tag tag) {
+        try {
+            String json = buildPairJson();
+            if (json == null) {
+                stopNfcReader();
+                toastMsg("生成配对内容失败");
+                return;
+            }
+            android.nfc.NdefRecord rec = android.nfc.NdefRecord.createMime(
+                    "application/dsh-remote.pair", json.getBytes("UTF-8"));
+            android.nfc.NdefMessage msg = new android.nfc.NdefMessage(rec);
+            android.nfc.tech.Ndef ndef = android.nfc.tech.Ndef.get(tag);
+            if (ndef != null) {
+                ndef.connect();
+                ndef.writeNdefMessage(msg);
+                ndef.close();
+            } else {
+                android.nfc.tech.NdefFormatable fmt = android.nfc.tech.NdefFormatable.get(tag);
+                if (fmt == null) {
+                    stopNfcReader();
+                    toastMsg("这个标签不支持写入 NDEF");
+                    return;
+                }
+                fmt.connect();
+                fmt.format(msg);
+                fmt.close();
+            }
+            stopNfcReader();
+            toastMsg("已写入标签，以后一贴就能连接");
+        } catch (Exception e) {
+            stopNfcReader();
+            toastMsg("写入 NFC 标签失败：" + e.getMessage());
         }
     }
 
@@ -7381,6 +7525,14 @@ public class MainActivity extends Activity {
         LinearLayout.LayoutParams qlp = new LinearLayout.LayoutParams(-1, -2);
         qlp.topMargin = dp(12);
         body.addView(scanQr, qlp);
+
+        TextView nfcPair = tv("NFC 一贴连接（读标签 / 写入标签）", 14, BLUE);
+        nfcPair.setGravity(Gravity.CENTER);
+        nfcPair.setPadding(0, dp(10), 0, dp(10));
+        nfcPair.setOnClickListener(v -> showNfcMenu());
+        LinearLayout.LayoutParams nlp = new LinearLayout.LayoutParams(-1, -2);
+        nlp.topMargin = dp(8);
+        body.addView(nfcPair, nlp);
 
         body.addView(tv("连接方式", 13, MUTED));
         LinearLayout modeRow = new LinearLayout(this);

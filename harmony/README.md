@@ -4,7 +4,7 @@
 
 - 目标平台：HarmonyOS NEXT（API 12 / 5.0.0 及以上）
 - 包名：`com.dsh.remote.harmony`
-- 版本：`0.3.78`（versionCode `300078`）
+- 版本：`0.3.79`（versionCode `300079`）
 - 自定义图标：`AppScope/resources/base/media/` 与 `entry/src/main/resources/base/media/` 已内置 `app_icon_<颜色>.png` 变体；鸿蒙不支持运行时切换桌面图标，构建前把选中的文件改名为 `app_icon.png` / `icon.png` 即可
 - 最低 SDK：`compatibleSdkVersion: "5.0.0(12)"`
 - 当前交付：完整源码工程；**本机没有 DevEco Studio / HarmonyOS SDK，未在本机编译出 HAP**。
@@ -147,4 +147,5 @@ harmony/
 ## 许可
 
 项目自有代码采用 MIT License，见仓库根目录 `LICENSE`。本工程不包含 DeepSeek Harness 本体、Android APK、第三方鲸鱼插件及其素材，也不包含 `freelane.py`。
+
 
