@@ -2,12 +2,13 @@
   "app": {
     "bundleName": "com.dsh.remote.harmony",
     "vendor": "dsh",
-    "versionCode": 300081,
-    "versionName": "0.3.81",
+    "versionCode": 300082,
+    "versionName": "0.3.82",
     "icon": "$media:app_icon",
     "label": "$string:app_name"
   }
 }
+
 
 
 

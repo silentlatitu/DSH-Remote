@@ -903,8 +903,68 @@ _RPC_LOCK = threading.Lock()
 _SESS_CACHE = {}    # (limit, archived) -> {"at": t, "data": ...}
 _HIST_CACHE = {}    # sid -> {"at": t, "data": ...}
 _MISC_CACHE = {}    # "name:sid[:extra]" -> {"at": t, "data": ...}
+_SESS_FL = {}       # 单飞锁，避免 DSH 卡住时一堆请求同时压过去
+_HIST_FL = {}
 _SESS_TTL = 60.0
 _HIST_TTL = 8.0
+_STALE_MAX = 12 * 3600.0   # 缓存数据最多兜底 12 小时；DSH 挂掉/卡死时手机仍能看到列表和历史
+_BG_RETRY_GAP = 120.0      # 后台刷新失败后 2 分钟内不再重试，避免把 DSH 压得更卡
+_RPC_CACHE_DIR = os.path.join(CENTRAL_TOKEN_DIR, "rpc-cache")
+
+
+def _cache_file(name):
+    return os.path.join(_RPC_CACHE_DIR, name)
+
+
+def _init_rpc_cache():
+    """把上次成功的结果从磁盘读回来：DSH 卡死/重启后，手机也能立刻看到最后的列表和历史。"""
+    try:
+        os.makedirs(_RPC_CACHE_DIR, exist_ok=True)
+    except Exception:
+        return
+    try:
+        for f in os.listdir(_RPC_CACHE_DIR):
+            p = os.path.join(_RPC_CACHE_DIR, f)
+            try:
+                raw = json.load(open(p, "r", encoding="utf-8"))
+            except Exception:
+                continue
+            at = float(raw.get("at") or 0)
+            data = raw.get("data")
+            if f.startswith("sessions_") and f.endswith(".json"):
+                parts = f[len("sessions_"):-len(".json")].split("_")
+                if len(parts) >= 2:
+                    try:
+                        key = (int(parts[0]), "_".join(parts[1:]))
+                    except Exception:
+                        continue
+                    with _RPC_LOCK:
+                        _SESS_CACHE[key] = {"at": at, "data": data, "busy": False, "fail_at": 0}
+            elif f.startswith("history_") and f.endswith(".json"):
+                sid = f[len("history_"):-len(".json")]
+                with _RPC_LOCK:
+                    _HIST_CACHE[sid] = {"at": at, "data": data, "busy": False, "fail_at": 0}
+    except Exception:
+        pass
+
+
+def _save_sessions_cache(key, data):
+    try:
+        os.makedirs(_RPC_CACHE_DIR, exist_ok=True)
+        limit, archived = key
+        name = "sessions_%d_%s.json" % (limit, re.sub(r"[^0-9a-zA-Z._-]", "_", str(archived)))
+        json.dump({"at": time.time(), "data": data}, open(_cache_file(name), "w", encoding="utf-8"))
+    except Exception:
+        pass
+
+
+def _save_history_cache(sid, data):
+    try:
+        os.makedirs(_RPC_CACHE_DIR, exist_ok=True)
+        name = "history_%s.json" % re.sub(r"[^0-9a-zA-Z._-]", "_", sid)
+        json.dump({"at": time.time(), "data": data}, open(_cache_file(name), "w", encoding="utf-8"))
+    except Exception:
+        pass
 
 
 def _misc_cached(key, ttl, fetch):
@@ -922,20 +982,49 @@ def _fetch_sessions(limit, archived):
     return dshapi.sessions(limit, archived=archived)
 
 
+def _spawn_sessions_refresh(key, limit, archived):
+    with _RPC_LOCK:
+        item = _SESS_CACHE.get(key)
+        if item is None:
+            return
+        now = time.time()
+        if item.get("busy"):
+            return
+        if now - item.get("fail_at", 0) < _BG_RETRY_GAP:
+            return
+        item["busy"] = True
+    threading.Thread(target=_refresh_sessions_bg, args=(limit, archived), daemon=True).start()
+
+
 def _sessions_cached(limit, archived):
     key = (limit, archived)
     with _RPC_LOCK:
         item = _SESS_CACHE.get(key)
-    if item is not None and time.time() - item["at"] < _SESS_TTL:
-        # 缓存有效直接回；超过 15s 就后台刷新一次（stale-while-revalidate）
-        if time.time() - item["at"] > 15 and not item.get("busy"):
-            item["busy"] = True
-            threading.Thread(target=_refresh_sessions_bg, args=(limit, archived), daemon=True).start()
+    now = time.time()
+    if item is not None and item.get("data") is not None and now - item["at"] < _STALE_MAX:
+        # 有缓存就先回，绝不因 DSH 卡住而让手机干等
+        if now - item["at"] > 15:
+            _spawn_sessions_refresh(key, limit, archived)
         return item["data"]
-    data = _fetch_sessions(limit, archived)
     with _RPC_LOCK:
-        _SESS_CACHE[key] = {"at": time.time(), "data": data}
-    return data
+        lock = _SESS_FL.setdefault(key, threading.Lock())
+    with lock:
+        with _RPC_LOCK:
+            item = _SESS_CACHE.get(key)
+            if item is not None and item.get("data") is not None and time.time() - item["at"] < _STALE_MAX:
+                return item["data"]
+            if item is not None and time.time() - item.get("fail_at", 0) < _BG_RETRY_GAP:
+                return None
+        try:
+            data = _fetch_sessions(limit, archived)
+        except Exception:
+            with _RPC_LOCK:
+                _SESS_CACHE[key] = {"at": 0, "data": None, "busy": False, "fail_at": time.time()}
+            return None
+        with _RPC_LOCK:
+            _SESS_CACHE[key] = {"at": time.time(), "data": data, "busy": False, "fail_at": 0}
+        _save_sessions_cache(key, data)
+        return data
 
 
 def _refresh_sessions_bg(limit, archived):
@@ -943,14 +1032,14 @@ def _refresh_sessions_bg(limit, archived):
     try:
         data = _fetch_sessions(limit, archived)
         with _RPC_LOCK:
-            _SESS_CACHE[key] = {"at": time.time(), "data": data}
+            _SESS_CACHE[key] = {"at": time.time(), "data": data, "busy": False, "fail_at": 0}
+        _save_sessions_cache(key, data)
     except Exception:
-        pass
-    finally:
         with _RPC_LOCK:
             item = _SESS_CACHE.get(key)
             if item is not None:
                 item["busy"] = False
+                item["fail_at"] = time.time()
 
 
 def _load_history(sid, limit, before):
@@ -965,37 +1054,63 @@ def _load_history(sid, limit, before):
     return data
 
 
+def _spawn_history_refresh(sid, limit):
+    with _RPC_LOCK:
+        item = _HIST_CACHE.get(sid)
+        if item is None:
+            return
+        now = time.time()
+        if item.get("busy"):
+            return
+        if now - item.get("fail_at", 0) < _BG_RETRY_GAP:
+            return
+        item["busy"] = True
+    threading.Thread(target=_refresh_history_bg, args=(sid, limit), daemon=True).start()
+
+
 def _history_cached(sid, limit, before):
     if before is not None:
         return _load_history(sid, limit, before)
     with _RPC_LOCK:
         item = _HIST_CACHE.get(sid)
-    if item is not None:
-        age = time.time() - item["at"]
-        if age < _HIST_TTL:
-            return item["data"]
-        if age < 300 and not item.get("busy"):
-            item["busy"] = True
-            threading.Thread(target=_refresh_history_bg, args=(sid, limit), daemon=True).start()
-            return item["data"]
-    data = _load_history(sid, limit, before)
+    now = time.time()
+    if item is not None and item.get("data") is not None and now - item["at"] < _STALE_MAX:
+        if now - item["at"] > _HIST_TTL:
+            _spawn_history_refresh(sid, limit)
+        return item["data"]
     with _RPC_LOCK:
-        _HIST_CACHE[sid] = {"at": time.time(), "data": data}
-    return data
+        lock = _HIST_FL.setdefault(sid, threading.Lock())
+    with lock:
+        with _RPC_LOCK:
+            item = _HIST_CACHE.get(sid)
+            if item is not None and item.get("data") is not None and time.time() - item["at"] < _STALE_MAX:
+                return item["data"]
+            if item is not None and time.time() - item.get("fail_at", 0) < _BG_RETRY_GAP:
+                return None
+        try:
+            data = _load_history(sid, limit, before)
+        except Exception:
+            with _RPC_LOCK:
+                _HIST_CACHE[sid] = {"at": 0, "data": None, "busy": False, "fail_at": time.time()}
+            return None
+        with _RPC_LOCK:
+            _HIST_CACHE[sid] = {"at": time.time(), "data": data, "busy": False, "fail_at": 0}
+        _save_history_cache(sid, data)
+        return data
 
 
 def _refresh_history_bg(sid, limit):
     try:
         data = _load_history(sid, limit, None)
         with _RPC_LOCK:
-            _HIST_CACHE[sid] = {"at": time.time(), "data": data}
+            _HIST_CACHE[sid] = {"at": time.time(), "data": data, "busy": False, "fail_at": 0}
+        _save_history_cache(sid, data)
     except Exception:
-        pass
-    finally:
         with _RPC_LOCK:
             item = _HIST_CACHE.get(sid)
             if item is not None:
                 item["busy"] = False
+                item["fail_at"] = time.time()
 
 
 def _invalidate_sessions():
@@ -1126,7 +1241,11 @@ class Handler(BaseHTTPRequestHandler):
             try:
                 limit = int(query.get("limit", ["60"])[0])
                 archived = query.get("archived", ["all"])[0]
-                self.send_json({"ok": True, "sessions": _sessions_cached(limit, archived)})
+                rows = _sessions_cached(limit, archived)
+                if rows is None:
+                    self.send_json({"ok": False, "error": "dsh_busy"}, 502)
+                    return
+                self.send_json({"ok": True, "sessions": rows})
             except Exception as exc:
                 self.send_json({"ok": False, "error": str(exc)}, 502)
         elif url.path == "/api/dsh/history":
@@ -1139,6 +1258,9 @@ class Handler(BaseHTTPRequestHandler):
                 before = query.get("before", [""])[0]
                 before = int(before) if before else None
                 data = _history_cached(sid, limit, before)
+                if data is None:
+                    self.send_json({"ok": False, "error": "dsh_busy"}, 502)
+                    return
                 self.send_json({"ok": True, **data})
             except Exception as exc:
                 self.send_json({"ok": False, "error": str(exc)}, 502)
@@ -1768,6 +1890,7 @@ def main():
     except Exception as exc:
         print("  tunnel: start failed:", exc)
     server = ThreadingHTTPServer(("0.0.0.0", PORT), Handler)
+    _init_rpc_cache()
     threading.Thread(target=_prewarm_caches, daemon=True).start()
     try:
         server.serve_forever()
