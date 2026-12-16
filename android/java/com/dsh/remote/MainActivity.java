@@ -77,6 +77,7 @@ public class MainActivity extends Activity {
     final java.util.Set<String> thinkClosedKeys = new java.util.HashSet<>();
     boolean themeDark = false;
     String launcherIcon = "default";
+    String pendingUpdateName = "";
     boolean steerWhenBusy = true;
     boolean showArchived = false;
     final java.util.Set<String> collapsedGroups = new java.util.HashSet<>();
@@ -5673,7 +5674,11 @@ public class MainActivity extends Activity {
                 toastMsg("安装完成，重开应用生效");
             } else {
                 String msg = intent.getStringExtra(android.content.pm.PackageInstaller.EXTRA_STATUS_MESSAGE);
-                toastMsg("安装失败：" + (msg == null ? ("状态 " + status) : msg));
+                if (pendingUpdateName.length() > 0) {
+                    prefs().edit().putString("skipUpdate", pendingUpdateName).apply();
+                }
+                toastMsg("安装失败：" + (msg == null ? ("状态 " + status) : msg)
+                        + "。如果反复提示，请卸载旧版后从电脑/网盘重新安装。");
             }
         }
     };
@@ -5741,6 +5746,8 @@ public class MainActivity extends Activity {
                             .setMessage("当前 " + localName + "，最新 " + remoteName + "（约 "
                                     + Math.max(1, size / 1024) + " KB）\n下载后按提示安装，重开应用生效。")
                             .setPositiveButton("下载更新", (d, w) -> {
+                                pendingUpdateName = remoteName;
+                                prefs().edit().putString("skipUpdate", remoteName).apply();
                                 if (ensureInstallPermission()) { downloadApk(sha); }
                             })
                             .setNegativeButton("取消", (d, w) -> {
@@ -5781,8 +5788,17 @@ public class MainActivity extends Activity {
         toastMsg("正在下载更新…");
         new Thread(() -> {
             final byte[] data = httpGetBytes("/api/apk");
-            if (data == null) { ui.post(() -> toastMsg("下载失败：连不上电脑端")); return; }
+            if (data == null) {
+                if (pendingUpdateName.length() > 0) {
+                    prefs().edit().putString("skipUpdate", pendingUpdateName).apply();
+                }
+                ui.post(() -> toastMsg("下载失败：连不上电脑端"));
+                return;
+            }
             if (expectSha.length() > 0 && !expectSha.equalsIgnoreCase(sha256Hex(data))) {
+                if (pendingUpdateName.length() > 0) {
+                    prefs().edit().putString("skipUpdate", pendingUpdateName).apply();
+                }
                 ui.post(() -> toastMsg("下载校验失败，请重试"));
                 return;
             }

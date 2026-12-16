@@ -8,7 +8,7 @@
 - Android APK（发布签名）：
   - 文件：`DSHRemote-debug.apk`、`android/DSHRemote-debug.apk`
   - 大小：570,462 字节
-  - SHA-256：`6B28C2DFDCC5DF042D01248EFED3B1BF3F74D2288B6B2C34A0F0F974177E9779`
+  - SHA-256：`3664482067C454D32E57F9386EE9ED246C93030E5677283629069D6FC92724B2`
 - 公开压缩包：`DSH-Remote-0.3.78-win-android-public.zip`
 
 > 0.3.75 起使用独立发布签名；0.3.74 及更早版本使用已泄漏的调试签名，从这些版本升级前需要先卸载旧版。0.3.75 → 0.3.78 可直接更新。
@@ -113,3 +113,4 @@ powershell -ExecutionPolicy Bypass -File .\sign-apk.ps1
 
 
 - 0.3.78 补充：Android 设置页新增应用图标选择（7 种配色，通过 activity-alias 切换）；Harmony 在 media 目录提供 app_icon_颜色.png 变体；bridge 电源操作改为自包含（关显示器用 Win32 广播，休眠用 shutdown /h），不再依赖用户桌面上的 lnk/bat。
+
