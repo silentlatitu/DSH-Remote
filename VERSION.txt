@@ -1,39 +1,4 @@
-DSH Remote 0.3.83 (Android versionCode 95)
-APK SHA-256: D011006A1ED795388E34B2B58DA8D03C6FD073D4BE091C6D4417531986DBBCB6
-QR pairing: launcher opens local /pair page; Android scans a photo of the QR (ZXing); HarmonyOS uses Scan Kit.
-Security: release-signed APK (private key not in repo); debug.keystore removed; launcher does not copy token to clipboard.
-Idempotency: clients send requestId with /api/dsh/send; bridge forwards it to session/prompt.
-DSH NEXT compatibility: launcher, bridge and dshapi detect DSH NEXT.exe (2.0.28-next) and legacy DeepSeek Harness.exe.
-Bridge token centralized in %LOCALAPPDATA%\DSH-Remote\bridge-token.txt so multiple bridge copies share one token.
-App icon: blue-violet gradient + white speech bubble + DSH monogram (Android drawable + Harmony media).
-Icon customization: Android settings can switch among 7 color variants via activity-alias; Harmony ships app_icon_<color>.png variants for pre-build choice.
-Power actions self-contained: monitor off uses Win32 broadcast; hibernate uses shutdown /h; no desktop lnk/bat dependency.
-NFC pairing: Android can read an NDEF pairing tag (tap to connect) or write the current connection info to a writable tag.
-Performance: chat renders latest 200 messages with fold row, session list skips unchanged redraws with a 3s fetch throttle, older messages trimmed beyond 600 in memory, stats/files deferred after opening a session, and stream connects through a probed healthy endpoint.
-Windows + Android release package
-No token, tunnel URL, chat data or DSH credentials are included.
-C++ sources: cpp/pc (native screenshot helper) + cpp/android (reference)
-Android whale widget feature and its assets were removed.
-DSH plugins dsh-whale-widget / dshpet-dshwe are not included.
-Public repository build: freelane.py / OpenCode free-lane proxy is excluded.
-HarmonyOS NEXT ArkTS source is included under harmony/ (no prebuilt HAP; build in DevEco Studio).
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
+1.1.1
+APK_SHA256=473d6c3d482103a689fb28556b83dbe6c08842ca110f8724f080a5570a051a63
+NATIVE_SHA256=8c35a515905bde82a899d542bb096319861f3b1cd7e90c870d8ee823c966ab3d
+HAP_SHA256=b9553989420815a3fabdd9904bee03916859a7379868dd7f39d139adb669697a

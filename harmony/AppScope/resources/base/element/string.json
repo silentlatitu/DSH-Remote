@@ -1,8 +1,3 @@
 {
-  "string": [
-    {
-      "name": "app_name",
-      "value": "DSH Remote"
-    }
-  ]
+  "string": [{ "name": "app_name", "value": "DSH Remote" }]
 }

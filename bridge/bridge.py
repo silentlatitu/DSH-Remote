@@ -1,1908 +1,1591 @@
-#!/usr/bin/env python3
-# -*- coding: utf-8 -*-
-"""DSH Remote bridge —— 电脑端控制台服务（监听 0.0.0.0:8770，局域网明文 HTTP）。
+# SPDX-License-Identifier: Apache-2.0
+"""DSH Remote local bridge. Python 3.10+, standard library only."""
+from __future__ import annotations
 
-兼容层（老接口，手机 App 还在用）：
-  GET  /api/ping
-  GET  /api/status                       DSH 进程/端口状态
-  POST /api/launch                       NSudo 拉起 DSH
-  POST /api/exec                         {"cmd":"..."} 走 cmd.exe
-  GET  /api/screen.jpg?monitor=&w=       截屏 JPEG（monitor=-1 全部虚拟屏；0..N 单屏；w 最大宽度）
-  GET  /api/screens                      显示器列表（index/name/width/height/primary）
-  GET  /api/apk                          下载最新安卓 APK（手机浏览器打开即可安装）
-  GET  /api/apk/info                     APK 版本/大小/sha256（App 内检查更新用）
-新增（走 dshapi，直连 127.0.0.1:3080 的正式 RPC）：
-  GET  /api/dsh/sessions?limit=60        真会话列表
-  GET  /api/dsh/history?sid=&limit=60&before=   会话消息
-  POST /api/dsh/send  {"sid":"...","text":"...","mode":"queue|steer"}
-  POST /api/dsh/new   {"cwd":"..."}      新建会话
-  POST /api/dsh/rename {"sid","title"}   重命名会话
-  GET  /api/dsh/state?sid=               运行态
-  GET  /api/dsh/stream?sid=              SSE：session/follow 实时事件流
-  GET  /api/dsh/context?sid=             模型目录+权限目录+当前选中
-  GET  /api/dsh/search?q=&scan=0        搜会话（标题+工作目录；scan=N 再扫最近 N 个会话正文）
-                                        （DSH 自带 session/search 在本机部署被禁用 openAt=never）
-  POST /api/dsh/retry  {"sid"}           重发该会话最后一条用户消息
-  POST /api/dsh/model    {"sid","provider","model","reasoningEffort"}
-  POST /api/dsh/permission {"sid","preset"}   （走 commands/execute 的 /permission）
-  GET  /api/dsh/meme/image?desc=&path=   表情图片（dsh-meme 图库；desc=[表情: 描述] 里的描述；无命中 404）
-  GET  /api/dsh/memes?q=&limit=          列表情图库（维护/浏览用）
-  GET  /api/dsh/attachment?id=sha256:... 会话附件（用户发的图片等）
-控制台（持久 shell）：
-  POST /api/shell/open {"shell":"cmd|powershell|bash"}  GET /api/shell/read?since=N
-  POST /api/shell/write {"data":"..."}  POST /api/shell/close
-鉴权：请求头 X-Bridge-Token 或查询参数 t。
-"""
-import base64
+import codecs
+import ctypes
+from ctypes import wintypes
 import hashlib
+import hmac
 import html
 import ipaddress
 import json
+import logging
+from logging.handlers import RotatingFileHandler
 import mimetypes
 import os
+from pathlib import Path
+import queue
 import re
-import shutil
+import secrets
+import signal
+import socket
+import struct
 import subprocess
 import sys
 import tempfile
 import threading
 import time
-import uuid
-import wave
+from collections import OrderedDict, defaultdict, deque
+from concurrent.futures import ThreadPoolExecutor
+from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from urllib.parse import urlparse, parse_qs
+from socketserver import ThreadingMixIn
+from typing import Any, Callable
+from urllib.parse import parse_qs, quote, urlparse
+import uuid
 
-HERE = os.path.dirname(os.path.abspath(__file__))
-sys.path.insert(0, HERE)
-import dshapi  # noqa: E402
-import dshstream  # noqa: E402
-import qrcodegen  # noqa: E402
+import dshapi
+import dshstream
+import kimibackend
+import qrcodegen
 
-TOKEN_FILE = os.path.join(HERE, "bridge-token.txt")
-CENTRAL_TOKEN_DIR = os.path.join(
-    os.environ.get("LOCALAPPDATA") or os.path.join(os.path.expanduser("~"), "AppData", "Local"),
-    "DSH-Remote")
-CENTRAL_TOKEN_FILE = os.path.join(CENTRAL_TOKEN_DIR, "bridge-token.txt")
-
-
-def _find_dsh_exe():
-    """自动定位 DeepSeek Harness 桌面程序：环境变量 → 常见安装目录 → 卸载注册表。"""
-    env = (os.environ.get("DSH_EXE") or "").strip().strip('"')
-    candidates = []
-    if env:
-        candidates.append(env)
-    local = os.environ.get("LOCALAPPDATA") or os.path.join(os.path.expanduser("~"), "AppData", "Local")
-    pf = os.environ.get("ProgramFiles") or r"C:\Program Files"
-    pf86 = os.environ.get("ProgramFiles(x86)") or r"C:\Program Files (x86)"
-    candidates += [
-        os.path.join(local, "Programs", "DSH NEXT", "DSH NEXT.exe"),
-        os.path.join(local, "DSH NEXT", "DSH NEXT.exe"),
-        os.path.join(pf, "DSH NEXT", "DSH NEXT.exe"),
-        os.path.join(pf86, "DSH NEXT", "DSH NEXT.exe"),
-        os.path.join(local, "Programs", "DeepSeek Harness", "DeepSeek Harness.exe"),
-        os.path.join(local, "DeepSeek Harness", "DeepSeek Harness.exe"),
-        os.path.join(pf, "DeepSeek Harness", "DeepSeek Harness.exe"),
-        os.path.join(pf86, "DeepSeek Harness", "DeepSeek Harness.exe"),
-    ]
-    for c in candidates:
-        try:
-            if c and os.path.isfile(c):
-                return os.path.normpath(c)
-        except Exception:
-            pass
-    try:
-        import winreg
-        roots = [(winreg.HKEY_LOCAL_MACHINE, winreg.KEY_READ | winreg.KEY_WOW64_64KEY),
-                 (winreg.HKEY_LOCAL_MACHINE, winreg.KEY_READ | winreg.KEY_WOW64_32KEY),
-                 (winreg.HKEY_CURRENT_USER, winreg.KEY_READ)]
-        seen = set()
-        for root, flags in roots:
-            try:
-                base = winreg.OpenKey(root, r"Software\Microsoft\Windows\CurrentVersion\Uninstall", 0, flags)
-            except Exception:
-                continue
-            idx = 0
-            while True:
-                try:
-                    name = winreg.EnumKey(base, idx)
-                    idx += 1
-                except OSError:
-                    break
-                if name in seen:
-                    continue
-                seen.add(name)
-                try:
-                    k = winreg.OpenKey(base, name)
-                    try:
-                        dn = str(winreg.QueryValueEx(k, "DisplayName")[0])
-                    except Exception:
-                        dn = ""
-                    if "deepseek harness" not in dn.lower() and "dsh next" not in dn.lower():
-                        continue
-                    for valname in ("InstallLocation", "DisplayIcon", "UninstallString"):
-                        try:
-                            v = str(winreg.QueryValueEx(k, valname)[0]).strip().strip('"')
-                        except Exception:
-                            continue
-                        if valname == "DisplayIcon":
-                            v = v.split(",")[0].strip().strip('"')
-                        if v.lower().endswith(".exe") and os.path.isfile(v):
-                            return v
-                        if v and os.path.isdir(v):
-                            for exe_name in ("DSH NEXT.exe", "DeepSeek Harness.exe"):
-                                exe = os.path.join(v, exe_name)
-                                if os.path.isfile(exe):
-                                    return exe
-                except Exception:
-                    pass
-    except Exception:
-        pass
-    return candidates[0] if candidates else "DeepSeek Harness.exe"
+HERE = Path(__file__).resolve().parent
+ROOT = HERE.parent
+PORT = int(os.environ.get("DSH_BRIDGE_PORT", "8770"))
+CENTRAL_TOKEN_DIR = Path(os.environ.get("LOCALAPPDATA", str(Path.home() / "AppData" / "Local"))) / "DSH-Remote"
+CENTRAL_TOKEN_FILE = CENTRAL_TOKEN_DIR / "bridge-token.txt"
+TOKEN_FILE = HERE / "bridge-token.txt"
+CACHE_DIR = CENTRAL_TOKEN_DIR / "rpc-cache"
+NSUDO = HERE / "NSudo.exe"
+SHOT = HERE / "screen.jpg"
+APK = ROOT / "android" / "DSHRemote-debug.apk"
+VERSION = (ROOT / "VERSION.txt").read_text(encoding="utf-8").splitlines()[0].strip() if (ROOT / "VERSION.txt").exists() else "0.3.83"
+CREATE_NO_WINDOW = 0x08000000
+MAX_BODY = 16 * 1024 * 1024
+SID_RE = re.compile(r"^[0-9a-zA-Z_-]{8,64}$")
+TUNNEL_HOST = os.environ.get("DSH_TUNNEL_HOST", "")
+if not TUNNEL_HOST and (HERE / "tunnel_url.txt").is_file():
+    TUNNEL_HOST = urlparse((HERE / "tunnel_url.txt").read_text(encoding="utf-8").strip()).hostname or ""
 
 
-DSH_EXE = _find_dsh_exe()
-NSUDO = os.environ.get("NSUDO") or r"C:\systemtools_windows\NSudo 6.2.1812.31\x64\NSudo.exe"
-
-
-def desktop_file(name):
-    for base in (os.path.join(os.path.expanduser("~"), "Desktop"),
-                 os.path.join(os.path.expanduser("~"), "OneDrive", "Desktop")):
-        p = os.path.join(base, name)
-        if os.path.isfile(p):
-            return p
-    return os.path.join(os.path.expanduser("~"), "Desktop", name)
-PORT = 8770
-SHOT = os.path.join(HERE, "shot.jpg")
-STT_SCRIPT = os.path.join(HERE, "stt.ps1")
-
-CAPTURE_PS = r"""
-Add-Type -AssemblyName System.Windows.Forms,System.Drawing
-$idx = __MON__
-$screens = [System.Windows.Forms.Screen]::AllScreens
-if ($idx -ge 0 -and $idx -lt $screens.Count) { $vs = $screens[$idx].Bounds } else { $vs = [System.Windows.Forms.SystemInformation]::VirtualScreen }
-$scale = [Math]::Min(1.0, __MAXW__ / $vs.Width)
-$w = [int]($vs.Width * $scale); $h = [int]($vs.Height * $scale)
-$full = New-Object System.Drawing.Bitmap $vs.Width, $vs.Height
-$fg = [System.Drawing.Graphics]::FromImage($full)
-$fg.CopyFromScreen($vs.Location, [System.Drawing.Point]::Empty, $vs.Size)
-$small = New-Object System.Drawing.Bitmap $w, $h
-$sg = [System.Drawing.Graphics]::FromImage($small)
-$sg.InterpolationMode = [System.Drawing.Drawing2D.InterpolationMode]::HighQualityBilinear
-$sg.DrawImage($full, 0, 0, $w, $h)
-$codec = [System.Drawing.Imaging.ImageCodecInfo]::GetImageEncoders() | Where-Object { $_.MimeType -eq "image/jpeg" }
-$ep = New-Object System.Drawing.Imaging.EncoderParameters 1
-$ep.Param[0] = New-Object System.Drawing.Imaging.EncoderParameter ([System.Drawing.Imaging.Encoder]::Quality, [long]95)
-$small.Save("__SHOT__", $codec, $ep)
-"""
-
-CAPTURE_PNG_PS = CAPTURE_PS[:CAPTURE_PS.index("$codec =")] + '$small.Save("__SHOT__", [System.Drawing.Imaging.ImageFormat]::Png)\n'
-
-LIST_SCREENS_PS = r"""
-Add-Type -AssemblyName System.Windows.Forms
-$out = @()
-$i = 0
-foreach ($s in [System.Windows.Forms.Screen]::AllScreens) {
-    $out += [pscustomobject]@{ index = $i; name = $s.DeviceName; width = $s.Bounds.Width; height = $s.Bounds.Height; x = $s.Bounds.X; y = $s.Bounds.Y; primary = [bool]$s.Primary }
-    $i += 1
-}
-$out | ConvertTo-Json -Compress
-"""
-
-
-ROOTS_FILE = os.path.join(HERE, "file_roots.json")
-_roots_lock = threading.Lock()
-
-
-def root_session(root):
-    """拿到（必要时创建）一个 cwd=root 的空白会话，用作 workspaceFiles 的作用域。"""
-    root = os.path.abspath(root)
-    with _roots_lock:
-        try:
-            data = json.load(open(ROOTS_FILE, "r", encoding="utf-8"))
-        except Exception:
-            data = {}
-        sid = data.get(root)
-        if sid:
-            try:
-                dshapi.state(sid)
-                return sid
-            except Exception:
-                pass
-        try:
-            v = dshapi.create(root)
-            sid = v["sessionId"]
-        except Exception:
-            raise
-        data[root] = sid
-        try:
-            json.dump(data, open(ROOTS_FILE, "w", encoding="utf-8"), ensure_ascii=False)
-        except Exception:
-            pass
-        return sid
-
-
-def load_token():
-    # 令牌集中保存到 %LOCALAPPDATA%\DSH-Remote\bridge-token.txt，
-    # 这样多份 bridge 副本（桌面发布包 / 项目目录 / packaging 目录）共用同一个令牌，
-    # 避免“已在运行的 bridge 用了另一个 token”导致新副本误判未启动。
-    if os.path.exists(CENTRAL_TOKEN_FILE):
-        t = open(CENTRAL_TOKEN_FILE, "r", encoding="utf-8").read().strip()
-        if t:
-            return t
-    if os.path.exists(TOKEN_FILE):
-        t = open(TOKEN_FILE, "r", encoding="utf-8").read().strip()
-        if t:
-            try:
-                os.makedirs(CENTRAL_TOKEN_DIR, exist_ok=True)
-                open(CENTRAL_TOKEN_FILE, "w", encoding="utf-8").write(t)
-            except Exception:
-                pass
-            return t
-    t = uuid.uuid4().hex[:16]
-    try:
-        os.makedirs(CENTRAL_TOKEN_DIR, exist_ok=True)
-        open(CENTRAL_TOKEN_FILE, "w", encoding="utf-8").write(t)
-    except Exception:
-        pass
-    try:
-        open(TOKEN_FILE, "w", encoding="utf-8").write(t)
-    except Exception:
-        pass
-    return t
+def load_token() -> str:
+    CENTRAL_TOKEN_DIR.mkdir(parents=True, exist_ok=True)
+    if CENTRAL_TOKEN_FILE.exists():
+        token = CENTRAL_TOKEN_FILE.read_text(encoding="utf-8").strip()
+        if re.fullmatch(r"[0-9a-f]{16}", token):
+            return token
+    if TOKEN_FILE.exists():
+        token = TOKEN_FILE.read_text(encoding="utf-8").strip()
+        if re.fullmatch(r"[0-9a-f]{16}", token):
+            temporary = CENTRAL_TOKEN_FILE.with_suffix(".tmp")
+            temporary.write_text(token + "\n", encoding="utf-8")
+            os.replace(temporary, CENTRAL_TOKEN_FILE)
+            return token
+    token = uuid.uuid4().hex[:16]
+    temporary = CENTRAL_TOKEN_FILE.with_suffix(".tmp")
+    temporary.write_text(token + "\n", encoding="utf-8")
+    os.replace(temporary, CENTRAL_TOKEN_FILE)
+    return token
 
 
 TOKEN = load_token()
+BACKEND_FILE = CENTRAL_TOKEN_DIR / "backend.json"
 
 
-def detect_client_platform(headers):
-    """Identify the connecting client platform for /api/ping diagnostics.
-
-    This is read-only: it does not change routing or any existing behavior.
-    Explicit X-DSH-Client wins; otherwise fall back to User-Agent.
-    """
-    explicit = str(headers.get("X-DSH-Client") or "").strip().lower()
-    if explicit in ("harmony", "harmonyos"):
-        return "harmony"
-    if explicit in ("android", "linux", "windows"):
-        return explicit
-    ua = str(headers.get("User-Agent") or "").lower()
-    if "harmonyos" in ua or "arkts" in ua or "harmony" in ua:
-        return "harmony"
-    if "android" in ua or "dalvik" in ua:
-        return "android"
-    if "windows" in ua:
-        return "windows"
-    if "linux" in ua:
-        return "linux"
-    return "unknown"
-_shot_lock = threading.Lock()
-_shot_cache = {"at": 0.0}
+def _load_backend() -> str:
+    configured = os.environ.get("DSH_BACKEND", "")
+    if configured in {"dsh", "kimi"}:
+        return configured
+    try:
+        value = json.loads(BACKEND_FILE.read_text(encoding="utf-8")).get("backend", "dsh")
+        return value if value in {"dsh", "kimi"} else "dsh"
+    except (OSError, ValueError):
+        return "dsh"
 
 
-def dsh_pid():
-    for image in ("DeepSeek Harness.exe", "DSH NEXT.exe"):
+ACTIVE_BACKEND = _load_backend()
+_BACKEND_REGISTRY_LOCK = threading.Lock()
+_BACKEND_REGISTRY: dict[str, str] = {}
+
+
+def _register_backend(sid: str, backend: str) -> None:
+    with _BACKEND_REGISTRY_LOCK:
+        _BACKEND_REGISTRY[sid] = backend
+
+
+def _set_backend(value: str) -> None:
+    global ACTIVE_BACKEND
+    if value not in {"dsh", "kimi"}:
+        raise ValueError("Backend must be dsh or kimi")
+    ACTIVE_BACKEND = value
+    _atomic_json(BACKEND_FILE, {"backend": value})
+    CACHE.invalidate("context:")
+
+
+def _backend(sid: str = "") -> str:
+    if sid:
+        with _BACKEND_REGISTRY_LOCK:
+            registered = _BACKEND_REGISTRY.get(sid)
+        if registered in {"dsh", "kimi"}:
+            return registered
+        if sid.startswith("session_"):
+            return "kimi"
+    return "dsh"
+
+
+def _is_kimi(sid: str) -> bool:
+    return _backend(sid) == "kimi"
+
+
+def _find_dsh_exe() -> Path | None:
+    candidates = []
+    if os.environ.get("DSH_EXE"):
+        candidates.append(Path(os.environ["DSH_EXE"]))
+    local = Path(os.environ.get("LOCALAPPDATA", ""))
+    program_files = Path(os.environ.get("ProgramFiles", "C:/Program Files"))
+    for name in ("DSH NEXT", "DeepSeek Harness"):
+        exe = f"{name}.exe"
+        candidates.extend([local / "Programs" / name / exe, local / name / exe, program_files / name / exe])
+    for candidate in candidates:
+        if candidate.is_file():
+            return candidate
+    if os.name == "nt":
         try:
-            out = subprocess.run(
-                ["tasklist", "/FI", "IMAGENAME eq " + image, "/FO", "CSV", "/NH"],
-                capture_output=True, text=True, timeout=10).stdout
-            for line in out.splitlines():
-                if image in line:
-                    return int(line.split(",")[1].strip('"'))
-        except Exception:
+            import winreg
+            for hive in (winreg.HKEY_CURRENT_USER, winreg.HKEY_LOCAL_MACHINE):
+                for view in (0, winreg.KEY_WOW64_32KEY, winreg.KEY_WOW64_64KEY):
+                    try:
+                        with winreg.OpenKey(hive, r"Software\Microsoft\Windows\CurrentVersion\Uninstall", 0, winreg.KEY_READ | view) as root:
+                            for index in range(winreg.QueryInfoKey(root)[0]):
+                                try:
+                                    with winreg.OpenKey(root, winreg.EnumKey(root, index)) as key:
+                                        name = str(winreg.QueryValueEx(key, "DisplayName")[0])
+                                        if "DeepSeek Harness" not in name and "DSH NEXT" not in name:
+                                            continue
+                                        location = Path(str(winreg.QueryValueEx(key, "InstallLocation")[0]))
+                                        for exe_name in dshapi.PROCESS_NAMES:
+                                            candidate = location / exe_name
+                                            if candidate.is_file():
+                                                return candidate
+                                except OSError:
+                                    continue
+                    except OSError:
+                        continue
+        except ImportError:
             pass
     return None
 
 
-def launch_dsh():
-    if os.path.exists(NSUDO):
-        subprocess.Popen([NSUDO, "-U:T", "-ShowWindowMode:Hide", DSH_EXE])
-    else:
-        subprocess.Popen([DSH_EXE], shell=False)
+class Metrics:
+    def __init__(self) -> None:
+        self.lock = threading.Lock()
+        self.counters: defaultdict[str, int] = defaultdict(int)
+        self.samples: defaultdict[str, deque[float]] = defaultdict(lambda: deque(maxlen=2048))
+
+    def count(self, name: str, amount: int = 1) -> None:
+        with self.lock:
+            self.counters[name] += amount
+
+    def observe(self, route: str, elapsed_ms: float) -> None:
+        with self.lock:
+            self.samples[route].append(elapsed_ms)
+
+    def snapshot(self) -> dict[str, Any]:
+        with self.lock:
+            counters = dict(self.counters)
+            samples = {key: sorted(values) for key, values in self.samples.items()}
+        histograms = {}
+        for route, values in samples.items():
+            def percentile(fraction: float) -> float:
+                return round(values[min(len(values) - 1, int(len(values) * fraction))], 3) if values else 0
+            histograms[route] = {"count": len(values), "p50": percentile(.50), "p95": percentile(.95), "p99": percentile(.99)}
+        return {"ok": True, "counters": counters, "latencyMs": histograms}
 
 
-def screenshot(monitor=-1, maxw=1200, fmt="jpeg"):
-    with _shot_lock:
-        template = CAPTURE_PNG_PS if fmt == "png" else CAPTURE_PS
-        script = (template.replace("__SHOT__", SHOT)
-                  .replace("__MON__", str(int(monitor)))
-                  .replace("__MAXW__", str(float(maxw))))
-        try:
-            if os.path.exists(SHOT):
-                os.remove(SHOT)
-        except Exception:
-            pass
-        subprocess.run(["powershell", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
-                        "-Command", script], capture_output=True, timeout=30)
-        try:
-            with open(SHOT, "rb") as f:
-                data = f.read()
-            _shot_cache["at"] = time.time()
-            return data
-        except Exception:
-            return None
+METRICS = Metrics()
 
 
-def list_screens():
+class RateLimiter:
+    def __init__(self) -> None:
+        self.lock = threading.Lock()
+        self.buckets: dict[str, tuple[float, float]] = {}
+        self.failures: dict[str, tuple[int, float]] = {}
+
+    def allowed(self, ip: str) -> bool:
+        now = time.monotonic()
+        with self.lock:
+            locked_until = self.failures.get(ip, (0, 0))[1]
+            if locked_until > now:
+                return False
+            tokens, updated = self.buckets.get(ip, (30.0, now))
+            tokens = min(30.0, tokens + (now - updated) * 10)
+            self.buckets[ip] = (tokens - 1, now)
+            return tokens >= 1
+
+    def failed_auth(self, ip: str) -> None:
+        now = time.monotonic()
+        with self.lock:
+            count, _ = self.failures.get(ip, (0, 0))
+            count += 1
+            self.failures[ip] = (count, now + 60 if count >= 5 else 0)
+
+
+LIMITER = RateLimiter()
+
+
+def _atomic_json(path: Path, value: Any) -> None:
     try:
-        out = subprocess.run(["powershell", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
-                              "-Command", LIST_SCREENS_PS], capture_output=True, timeout=20).stdout
-        data = json.loads(out.decode("utf-8", "replace") or "[]")
-        if isinstance(data, dict):
-            data = [data]
-        return data
-    except Exception:
-        return []
+        path.parent.mkdir(parents=True, exist_ok=True)
+        temporary = path.with_name(path.name + f".{threading.get_ident()}.tmp")
+        temporary.write_text(json.dumps(value, ensure_ascii=False, separators=(",", ":")), encoding="utf-8")
+        os.replace(temporary, path)
+    except OSError:
+        pass
 
 
-# ---------- 多连接方式：局域网 / 蓝牙 PAN / Cloudflare WARP / Cloudflare Tunnel ----------
+class RpcCache:
+    def __init__(self) -> None:
+        self.lock = threading.RLock()
+        self.values: dict[str, tuple[float, Any]] = {}
+        self.fail_at: dict[str, float] = {}
+        self.flights: dict[str, threading.Lock] = {}
+        self.flight_guard = threading.Lock()
 
-ENDPOINTS_PS = r"""
-Get-NetIPConfiguration | Where-Object { $_.NetAdapter.Status -eq 'Up' } | ForEach-Object {
-    $ip = $null
-    if ($_.IPv4Address) { $ip = ($_.IPv4Address | Select-Object -First 1).IPAddress }
-    if ($ip) {
-        [pscustomobject]@{ alias = $_.InterfaceAlias; description = $_.InterfaceDescription; ip = $ip; mac = $_.NetAdapter.MacAddress }
-    }
-} | ConvertTo-Json -Compress
-"""
-CLOUDFLARED = os.path.join(HERE, "cloudflared.exe")
-TUNNEL_URL_FILE = os.path.join(HERE, "tunnel_url.txt")
-_ep_lock = threading.Lock()
-_ep_cache = {"at": 0.0, "items": []}
-ENDPOINTS_MAX_AGE = 20.0
-_tunnel_proc = None
+    def flight(self, key: str) -> threading.Lock:
+        with self.flight_guard:
+            return self.flights.setdefault(key, threading.Lock())
 
+    def invalidate(self, prefix: str = "") -> None:
+        with self.lock:
+            for key in list(self.values):
+                if key.startswith(prefix):
+                    del self.values[key]
+            for key in list(self.fail_at):
+                if key.startswith(prefix):
+                    del self.fail_at[key]
 
-def tunnel_url():
-    try:
-        with open(TUNNEL_URL_FILE, "r", encoding="utf-8") as f:
-            return f.read().strip()
-    except Exception:
-        return ""
+    def merge_history(self, sid: str, message: dict[str, Any]) -> None:
+        with self.lock:
+            for key, (created, value) in list(self.values.items()):
+                if not key.startswith(f"history:{sid}:") or not isinstance(value, dict):
+                    continue
+                rows = list(value.get("messages", []))
+                if not any(row.get("requestId") == message.get("requestId") for row in rows):
+                    rows.append(message)
+                    self.values[key] = (created, dict(value, messages=rows[-600:]))
 
-
-def local_endpoints():
-    now = time.time()
-    with _ep_lock:
-        if now - _ep_cache["at"] < ENDPOINTS_MAX_AGE:
-            items = [dict(x) for x in _ep_cache["items"]]
-        else:
-            items = []
+    def get(self, key: str, ttl: float, fetcher: Callable[[], Any], disk: Path | None = None,
+            background: bool = False) -> Any:
+        now = time.monotonic()
+        with self.lock:
+            cached = self.values.get(key)
+            if cached and now - cached[0] > 12 * 3600:
+                cached = None
+            if cached and (now - cached[0] <= ttl or background):
+                METRICS.count("cache_hit")
+                if background and now - cached[0] > 15 and now - self.fail_at.get(key, 0) > 120:
+                    threading.Thread(target=self._refresh_bg, args=(key, fetcher, disk), daemon=True).start()
+                return cached[1]
+            METRICS.count("cache_miss")
+            if not cached and now - self.fail_at.get(key, 0) < 120:
+                return None
+        flight = self.flight(key)
+        with flight:
+            now = time.monotonic()
+            with self.lock:
+                cached = self.values.get(key)
+                if cached and now - cached[0] > 12 * 3600:
+                    cached = None
+                if cached and (now - cached[0] <= ttl or background):
+                    return cached[1]
+                if not cached and now - self.fail_at.get(key, 0) < 120:
+                    return None
             try:
-                out = subprocess.run(["powershell", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
-                                      "-Command", ENDPOINTS_PS], capture_output=True, timeout=20).stdout
-                data = json.loads(out.decode("utf-8", "replace") or "[]")
-                if isinstance(data, dict):
-                    data = [data]
-                seen = set()
-                for item in data:
-                    ip = (item.get("ip") or "").strip()
-                    if not ip or ip.startswith("127.") or ip.startswith("169.254."):
-                        continue
-                    name = ((item.get("alias") or "") + " " + (item.get("description") or "")).lower()
-                    if any(k in name for k in ("virtualbox", "hyper-v", "vethernet", "vmware", "wsl",
-                                                "loopback", "tap-", "openvpn")):
-                        continue
-                    if "bluetooth" in name or "蓝牙" in name:
-                        etype, label = "bt", "蓝牙"
-                    elif "warp" in name or "cloudflare" in name:
-                        etype, label = "warp", "Cloudflare WARP"
-                    elif ip.startswith("192.168.44.") or ip.startswith("192.168.137.") or ip.startswith("192.168.49."):
-                        etype, label = "bt", "蓝牙/共享"
-                    else:
-                        etype, label = "lan", "局域网"
-                    url = "http://" + ip + ":" + str(PORT)
-                    if url in seen:
-                        continue
-                    seen.add(url)
-                    items.append({"type": etype, "label": label, "url": url, "name": item.get("alias") or "",
-                                  "mac": item.get("mac") or ""})
+                value = fetcher()
             except Exception:
-                pass
-            _ep_cache["items"] = [dict(x) for x in items]
-            _ep_cache["at"] = now
-    remote = tunnel_url()
-    if remote and all(x.get("url") != remote for x in items):
-        items.append({"type": "remote", "label": "Cloudflare Tunnel", "url": remote, "name": "cloudflared"})
-    return items
+                with self.lock:
+                    self.fail_at[key] = time.monotonic()
+                METRICS.count("errors_total")
+                return cached[1] if cached else None
+            with self.lock:
+                self.values[key] = (time.monotonic(), value)
+                self.fail_at.pop(key, None)
+            if disk:
+                _atomic_json(disk, {"created": time.time(), "value": value})
+            return value
 
-
-def make_pair_payload():
-    servers = []
-    for item in local_endpoints():
-        url = str(item.get("url") or "").rstrip("/")
-        if not url:
-            continue
-        host = urlparse(url).hostname or ""
-        if host in ("127.0.0.1", "localhost", "::1"):
-            continue
-        if url not in servers:
-            servers.append(url)
-    return {"type": "dsh-remote-pair", "v": 1, "token": TOKEN, "servers": servers}
-
-
-def make_qr_svg(text, border=4):
-    try:
-        qr = qrcodegen.QrCode.encode_text(text, qrcodegen.QrCode.Ecc.MEDIUM)
-    except Exception:
-        return ""
-    size = qr.get_size()
-    dim = size + border * 2
-    parts = [
-        '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 %d %d" shape-rendering="crispEdges">' % (dim, dim),
-        '<rect width="100%%" height="100%%" fill="#ffffff"/>',
-        '<g fill="#000000">',
-    ]
-    for y in range(size):
-        for x in range(size):
-            if qr.get_module(x, y):
-                parts.append('<rect x="%d" y="%d" width="1" height="1"/>' % (x + border, y + border))
-    parts.append("</g></svg>")
-    return "".join(parts)
-
-
-def pairing_page_html():
-    payload = make_pair_payload()
-    payload_text = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
-    svg = make_qr_svg(payload_text)
-    servers = "".join("<li><code>%s</code></li>" % html.escape(u) for u in payload["servers"]) or "<li>（未发现可用地址）</li>"
-    token = html.escape(str(payload["token"]))
-    payload_attr = html.escape(payload_text, quote=True)
-    qr_html = svg if svg else "<p>二维码生成失败，请复制下方连接信息。</p>"
-    return """<!doctype html>
-<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>DSH Remote 扫码连接</title>
-<style>
-body{margin:0;background:#f4f6fa;color:#111827;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI","Microsoft YaHei",sans-serif}
-.wrap{max-width:620px;margin:0 auto;padding:28px 20px}
-h1{font-size:24px;margin:0 0 10px}
-h2{font-size:15px;margin:20px 0 8px}
-p{line-height:1.6;color:#4b5563;font-size:14px}
-.card{background:#fff;border-radius:16px;padding:22px;box-shadow:0 8px 28px rgba(0,0,0,.06)}
-.qr{background:#fff;border:1px solid #e5e7eb;border-radius:14px;padding:14px;margin:16px auto;width:min(80vw,340px)}
-.qr svg{display:block;width:100%%;height:auto}
-ul{padding-left:20px;margin:6px 0}
-code{background:#f3f4f6;border-radius:6px;padding:2px 5px;word-break:break-all;font-size:12px}
-.buttons{display:flex;gap:10px;flex-wrap:wrap;margin-top:14px}
-button{border:0;border-radius:10px;padding:10px 14px;background:#2563eb;color:#fff;font-size:14px;cursor:pointer}
-button.secondary{background:#e8eef9;color:#2563eb}
-.note{font-size:12px;color:#9ca3af;margin-top:14px}
-details{margin-top:14px;background:#f9fafb;border-radius:10px;padding:10px 12px}
-summary{cursor:pointer;color:#2563eb;font-size:13px}
-</style></head><body><div class="wrap">
-<h1>DSH Remote 扫码连接</h1>
-<p>用手机 DSH Remote 的“扫码连接”扫描下方二维码。二维码包含电脑地址和访问令牌，请勿截图分享给他人。</p>
-<div class="qr">%s</div>
-<h2>可用连接地址</h2>
-<ul>%s</ul>
-<div class="buttons">
-<button data-value="%s" onclick="copyValue(this,'token')">复制令牌</button>
-<button class="secondary" data-value="%s" onclick="copyValue(this,'payload')">复制二维码内容</button>
-</div>
-<details><summary>手动连接信息</summary>
-<p>令牌：<code id="token">%s</code></p>
-<p>二维码内容：<code>%s</code></p>
-</details>
-<p class="note">此页面仅允许在这台电脑上通过 127.0.0.1 / localhost 打开；手机无法直接访问本页面。</p>
-</div>
-<script>
-function copyValue(el, kind){
-  var text = el.getAttribute('data-value') || '';
-  if (navigator.clipboard && navigator.clipboard.writeText) {
-    navigator.clipboard.writeText(text).then(function(){ alert(kind === 'token' ? '令牌已复制' : '二维码内容已复制'); },
-      function(){ alert('复制失败，请手动选择文本复制'); });
-  } else { alert('当前浏览器不支持自动复制，请展开“手动连接信息”复制'); }
-}
-</script></body></html>""" % (qr_html, servers, html.escape(str(payload["token"]), quote=True), payload_attr, token, html.escape(payload_text))
-
-
-def send_wol(mac, broadcast=None):
-    """向指定 MAC 发 Wake-on-LAN 魔术包（UDP 9/7）。"""
-    import socket
-    clean = re.sub(r"[^0-9A-Fa-f]", "", str(mac or ""))
-    if len(clean) != 12:
-        raise ValueError("bad mac")
-    packet = b"\xff" * 6 + bytes.fromhex(clean) * 16
-    targets = []
-    if broadcast:
-        targets.append(str(broadcast))
-    targets.append("255.255.255.255")
-    # 从本机 LAN 地址推算 /24 广播地址
-    for ep in local_endpoints():
-        if ep.get("type") != "lan":
-            continue
+    def _refresh_bg(self, key: str, fetcher: Callable[[], Any], disk: Path | None) -> None:
+        flight = self.flight(key)
+        if not flight.acquire(blocking=False):
+            return
         try:
-            host = ep["url"].split("://", 1)[1].split(":", 1)[0]
-            if re.match(r"^\d+\.\d+\.\d+\.\d+$", host):
-                targets.append(host.rsplit(".", 1)[0] + ".255")
+            value = fetcher()
+            with self.lock:
+                self.values[key] = (time.monotonic(), value)
+                self.fail_at.pop(key, None)
+            if disk:
+                _atomic_json(disk, {"created": time.time(), "value": value})
         except Exception:
-            pass
-    targets = list(dict.fromkeys(targets))
-    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-    try:
-        s.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
-        for t in targets:
-            for port in (9, 7):
-                try:
-                    s.sendto(packet, (t, port))
-                except Exception:
-                    pass
-        return targets
-    finally:
-        s.close()
+            with self.lock:
+                self.fail_at[key] = time.monotonic()
+        finally:
+            flight.release()
+
+    def load_disk(self) -> None:
+        if not CACHE_DIR.is_dir():
+            return
+        now = time.time()
+        for path in CACHE_DIR.glob("*.json"):
+            try:
+                record = json.loads(path.read_text(encoding="utf-8"))
+                age = max(0, now - float(record["created"]))
+                if age <= 12 * 3600:
+                    self.values[path.stem.replace("__", ":")] = (time.monotonic() - age, record["value"])
+            except (OSError, ValueError, TypeError, KeyError):
+                continue
 
 
-def power_action(action):
-    """关机 / 重启 / 锁屏。"""
-    act = str(action or "").strip().lower()
-    if act == "shutdown":
-        cmd = ["shutdown", "/s", "/t", "3"] if os.name == "nt" else ["shutdown", "-h", "now"]
-    elif act == "reboot":
-        cmd = ["shutdown", "/r", "/t", "3"] if os.name == "nt" else ["shutdown", "-r", "now"]
-    elif act == "lock":
-        if os.name != "nt":
-            raise ValueError("unsupported")
-        cmd = ["rundll32.exe", "user32.dll,LockWorkStation"]
-    elif act == "monitor_off":
-        if os.name != "nt":
-            raise ValueError("unsupported")
-        # 默认用系统自带能力关闭显示器（不依赖用户桌面上的 lnk/ps1）；
-        # 用户如果自备了提权脚本，可通过环境变量 DSH_MONITOR_OFF_PS1 指定覆盖。
-        ps1 = os.environ.get("DSH_MONITOR_OFF_PS1") or ""
-        if ps1 and os.path.isfile(ps1):
-            cmd_line = [r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe",
-                        "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", ps1]
-            if os.path.isfile(NSUDO):
-                cmd_line = [NSUDO, "-U:T", "-ShowWindowMode:Hide"] + cmd_line
-            subprocess.Popen(cmd_line, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                             creationflags=0x08000000)
-            return act
-        import ctypes
-        HWND_BROADCAST = 0xFFFF
-        WM_SYSCOMMAND = 0x0112
-        SC_MONITORPOWER = 0xF170
-        SMTO_ABORTIFHUNG = 0x0002
-        result = ctypes.c_ulong()
-        ctypes.windll.user32.SendMessageTimeoutW(
-            HWND_BROADCAST, WM_SYSCOMMAND, SC_MONITORPOWER, 2, SMTO_ABORTIFHUNG, 5000,
-            ctypes.byref(result))
-        return act
-    elif act == "hibernate":
-        if os.name != "nt":
-            raise ValueError("unsupported")
-        custom = os.environ.get("DSH_HIBERNATE_CMD") or ""
-        cmd = ["cmd.exe", "/c", custom] if custom else ["shutdown", "/h"]
-    else:
-        raise ValueError("unknown action")
-    subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                     creationflags=0x08000000 if os.name == "nt" else 0)
-    return act
+CACHE = RpcCache()
+_PENDING_LOCK = threading.Lock()
+_PENDING: defaultdict[str, list[dict[str, Any]]] = defaultdict(list)
+_STREAMS_LOCK = threading.Lock()
+_STREAMS: dict[str, threading.Event] = {}
 
 
-def mouse_action(payload):
-    """虚拟鼠标：move / click / scroll。坐标为虚拟屏物理像素，点击时可先移动再到点。"""
+def _cache_path(key: str) -> Path:
+    return CACHE_DIR / (key.replace(":", "__") + ".json")
+
+
+def _sessions_cached(limit: int, archived: str) -> Any:
+    key = f"sessions:{limit}:{archived}"
+    def fetch() -> dict[str, Any]:
+        rows = []
+        errors = {}
+        try:
+            for row in dshapi.sessions(limit):
+                row["backend"] = "dsh"
+                _register_backend(row["id"], "dsh")
+                rows.append(row)
+        except dshapi.DshError as exc:
+            errors["dsh"] = str(exc)
+        try:
+            for row in kimibackend.sessions(limit, archived):
+                _register_backend(row["id"], "kimi")
+                rows.append(row)
+        except dshapi.DshError as exc:
+            errors["kimi"] = str(exc)
+        if not rows and errors:
+            raise dshapi.DshError("; ".join(errors.values()))
+        if archived == "exclude":
+            rows = [row for row in rows if not row["archived"]]
+        elif archived == "only":
+            rows = [row for row in rows if row["archived"]]
+        rows.sort(key=lambda row: (not row["pinned"], -(float(row["updatedAt"] or 0) if str(row["updatedAt"] or 0).replace(".", "", 1).isdigit() else 0)))
+        result = {"ok": True, "sessions": rows}
+        if errors:
+            result["backendErrors"] = errors
+        return result
+    return CACHE.get(key, 60, fetch, _cache_path(key), True)
+
+
+def _history_cached(sid: str, limit: int, before: str = "") -> Any:
+    key = f"history:{sid}:{limit}:{before or 'latest'}"
+    def fetch() -> dict[str, Any]:
+        rows, has_more = kimibackend.messages(sid, limit, before) if _is_kimi(sid) else dshapi.messages(sid, limit, before or None)
+        if not before:
+            with _PENDING_LOCK:
+                delivered = {str(row.get("requestId") or row.get("messageId") or "") for row in rows}
+                _PENDING[sid] = [pending for pending in _PENDING.get(sid, []) if pending.get("requestId") not in delivered]
+                rows.extend(_PENDING.get(sid, []))
+        def sequence(row: dict[str, Any]) -> tuple[int, float]:
+            try:
+                return (0, float(row.get("seq", 0)))
+            except (TypeError, ValueError):
+                return (1, 0)
+        rows.sort(key=sequence)
+        return {"ok": True, "messages": rows[-600:], "hasMore": has_more}
+    return CACHE.get(key, 8, fetch, _cache_path(key), True)
+
+
+def _misc_cached(kind: str, sid: str, ttl: float, fetcher: Callable[[], Any]) -> Any:
+    return CACHE.get(f"{kind}:{sid or 'default'}", ttl, fetcher)
+
+
+def _refresh_sessions_bg() -> None:
+    CACHE.invalidate("sessions:")
+
+
+def _refresh_history_bg(sid: str) -> None:
+    CACHE.invalidate(f"history:{sid}:")
+
+
+def _init_rpc_cache() -> None:
+    CACHE.load_disk()
+
+
+def _prewarm_caches() -> None:
+    def run() -> None:
+        time.sleep(2)
+        result = _sessions_cached(60, "all")
+        if result:
+            for row in result.get("sessions", [])[:3]:
+                _history_cached(row["id"], 20)
+    threading.Thread(target=run, name="cache-prewarm", daemon=True).start()
+
+
+def power_action(action: str) -> None:
+    commands = {
+        "shutdown": ["shutdown", "/s", "/t", "3"],
+        "reboot": ["shutdown", "/r", "/t", "3"],
+        "lock": ["rundll32.exe", "user32.dll,LockWorkStation"],
+        "hibernate": os.environ.get("DSH_HIBERNATE_CMD", "shutdown /h").split(),
+    }
+    if action == "monitor_off":
+        script = os.environ.get("DSH_MONITOR_OFF_PS1", "")
+        if script and Path(script).is_file():
+            command = [str(NSUDO), "-U:T", "-ShowWindowMode:Hide", "powershell.exe", "-File", script] if NSUDO.is_file() else ["powershell.exe", "-File", script]
+            subprocess.Popen(command, creationflags=CREATE_NO_WINDOW)
+        elif os.name == "nt":
+            result = wintypes.DWORD()
+            ctypes.windll.user32.SendMessageTimeoutW(0xFFFF, 0x0112, 0xF170, 2, 2, 5000, ctypes.byref(result))
+        return
+    if action not in commands:
+        raise ValueError("Unsupported power action")
+    if action in {"shutdown", "reboot"}:
+        check = HERE / "tools" / ("shutcheck.bat" if action == "shutdown" else "rebootcheck.bat")
+        final = HERE / "tools" / ("shutdown.bat" if action == "shutdown" else "reboot.bat")
+        if check.is_file() and final.is_file():
+            output = subprocess.run([str(check)], capture_output=True, text=True, timeout=30, creationflags=CREATE_NO_WINDOW).stdout.strip()
+            if output != "OK":
+                raise RuntimeError(output.removeprefix("BLOCK:") or "Power action blocked")
+            subprocess.Popen([str(final)], creationflags=CREATE_NO_WINDOW)
+            return
+    subprocess.Popen(commands[action], creationflags=CREATE_NO_WINDOW)
+
+
+def mouse_action(data: dict[str, Any]) -> None:
     if os.name != "nt":
-        raise ValueError("unsupported")
-    import ctypes
-    u = ctypes.windll.user32
-    act = str(payload.get("action") or "").strip().lower()
-    x = payload.get("x")
-    y = payload.get("y")
-    if act in ("move", "click", "scroll") and x is not None and y is not None:
-        u.SetCursorPos(int(x), int(y))
-    if act == "move":
-        return "move"
-    if act == "click":
-        button = str(payload.get("button") or "left").lower()
-        count = int(payload.get("count") or 1)
-        down, up = {"left": (0x0002, 0x0004), "right": (0x0008, 0x0010),
-                    "middle": (0x0020, 0x0040)}.get(button, (0x0002, 0x0004))
-        for _ in range(max(1, min(5, count))):
-            u.mouse_event(down, 0, 0, 0, 0)
-            time.sleep(0.02)
-            u.mouse_event(up, 0, 0, 0, 0)
-            time.sleep(0.06)
-        return "click"
-    if act == "scroll":
-        dy = int(payload.get("dy") or 0)
-        u.mouse_event(0x0800, 0, 0, dy, 0)   # MOUSEEVENTF_WHEEL，+120 向上滚
-        return "scroll"
-    raise ValueError("unknown_action")
+        raise RuntimeError("Mouse control requires Windows")
+    action = str(data.get("action", "move"))
+    user32 = ctypes.windll.user32
+    if "x" in data and "y" in data:
+        user32.SetCursorPos(int(data["x"]), int(data["y"]))
+    events = {"leftdown": 0x0002, "leftup": 0x0004, "rightdown": 0x0008, "rightup": 0x0010,
+              "middledown": 0x0020, "middleup": 0x0040}
+    if action == "click":
+        button = str(data.get("button", "left"))
+        for _ in range(max(1, min(int(data.get("count", 1)), 3))):
+            user32.mouse_event(events.get(button + "down", 0x0002), 0, 0, 0, 0)
+            user32.mouse_event(events.get(button + "up", 0x0004), 0, 0, 0, 0)
+    elif action in events:
+        user32.mouse_event(events[action], 0, 0, 0, 0)
+    elif action == "wheel":
+        user32.mouse_event(0x0800, 0, 0, int(data.get("dy", 0)), 0)
 
 
-def keyboard_action(payload):
-    """虚拟键盘：type 文本（支持中文，按 UTF-16 逐字发 KEYEVENTF_UNICODE）/ key 组合键。"""
+def keyboard_action(data: dict[str, Any]) -> None:
     if os.name != "nt":
-        raise ValueError("unsupported")
-    import ctypes
-    from ctypes import wintypes
-    ULONG_PTR = ctypes.c_size_t
+        raise RuntimeError("Keyboard control requires Windows")
+    user32 = ctypes.windll.user32
+    action = str(data.get("action", "type"))
+    if action == "key":
+        key = str(data.get("text", "")).upper()
+        codes = {"ENTER": 0x0D, "ESC": 0x1B, "TAB": 0x09, "BACKSPACE": 0x08, "DELETE": 0x2E,
+                 "UP": 0x26, "DOWN": 0x28, "LEFT": 0x25, "RIGHT": 0x27, "HOME": 0x24, "END": 0x23}
+        code = codes.get(key)
+        if code is None and len(key) == 1:
+            code = user32.VkKeyScanW(ord(key)) & 0xFF
+        if code:
+            user32.keybd_event(code, 0, 0, 0)
+            user32.keybd_event(code, 0, 2, 0)
+        return
+
     class KEYBDINPUT(ctypes.Structure):
         _fields_ = [("wVk", wintypes.WORD), ("wScan", wintypes.WORD), ("dwFlags", wintypes.DWORD),
-                    ("time", wintypes.DWORD), ("dwExtraInfo", ULONG_PTR)]
+                    ("time", wintypes.DWORD), ("dwExtraInfo", wintypes.ULONG_PTR)]
     class MOUSEINPUT(ctypes.Structure):
         _fields_ = [("dx", wintypes.LONG), ("dy", wintypes.LONG), ("mouseData", wintypes.DWORD),
-                    ("dwFlags", wintypes.DWORD), ("time", wintypes.DWORD), ("dwExtraInfo", ULONG_PTR)]
+                    ("dwFlags", wintypes.DWORD), ("time", wintypes.DWORD), ("dwExtraInfo", wintypes.ULONG_PTR)]
     class INPUTUNION(ctypes.Union):
         _fields_ = [("ki", KEYBDINPUT), ("mi", MOUSEINPUT)]
     class INPUT(ctypes.Structure):
-        _fields_ = [("type", wintypes.DWORD), ("u", INPUTUNION)]
-    u = ctypes.windll.user32
-    def send(items):
-        n = len(items)
-        if n <= 0:
-            return
-        arr = (INPUT * n)(*items)
-        u.SendInput(n, arr, ctypes.sizeof(INPUT))
-    def key_item(vk=0, scan=0, flags=0):
-        inp = INPUT()
-        inp.type = 1
-        inp.u.ki = KEYBDINPUT(vk, scan, flags, 0, 0)
-        return inp
-    def tap_vk(vk):
-        send([key_item(vk, 0, 0), key_item(vk, 0, 2)])
-    act = str(payload.get("action") or "").strip().lower()
-    if act == "type":
-        text = str(payload.get("text") or "")
-        data = text.encode("utf-16-le", "surrogatepass")
-        for i in range(0, len(data), 2):
-            code = data[i] | (data[i + 1] << 8)
-            if code in (0x0A, 0x0D):
-                tap_vk(0x0D)
-                continue
-            if code == 0x09:
-                tap_vk(0x09)
-                continue
-            send([key_item(0, code, 0x0004), key_item(0, code, 0x0004 | 0x0002)])
-            time.sleep(0.002)
-        return "type"
-    if act == "key":
-        combo = str(payload.get("key") or "").strip().lower()
-        if not combo:
-            raise ValueError("key_required")
-        vk_map = {"enter": 0x0D, "return": 0x0D, "backspace": 0x08, "tab": 0x09, "esc": 0x1B,
-                  "escape": 0x1B, "space": 0x20, "delete": 0x2E, "del": 0x2E,
-                  "left": 0x25, "up": 0x26, "right": 0x27, "down": 0x28,
-                  "home": 0x24, "end": 0x23, "pageup": 0x21, "pagedown": 0x22,
-                  "f1": 0x70, "f2": 0x71, "f3": 0x72, "f4": 0x73, "f5": 0x74,
-                  "f6": 0x75, "f7": 0x76, "f8": 0x77, "f9": 0x78, "f10": 0x79,
-                  "f11": 0x7A, "f12": 0x7B, "win": 0x5B, "ctrl": 0x11, "shift": 0x10,
-                  "alt": 0x12, "printscreen": 0x2C}
-        mod_map = {"ctrl": 0x11, "control": 0x11, "shift": 0x10, "alt": 0x12, "win": 0x5B}
-        parts = [p.strip() for p in combo.split("+") if p.strip()]
-        mods = []
-        for p in parts[:-1]:
-            if p not in mod_map:
-                raise ValueError("unknown_modifier:" + p)
-            mods.append(mod_map[p])
-        last = parts[-1]
-        if len(last) == 1:
-            vk = ord(last.upper()) if last.isalpha() else (ord(last) if last.isdigit() else 0)
-            if last.isalpha():
-                vk = 0x41 + (ord(last.upper()) - ord("A"))
-            elif last.isdigit():
-                vk = 0x30 + (ord(last) - ord("0"))
-            else:
-                raise ValueError("unknown_key:" + last)
-        else:
-            if last not in vk_map:
-                raise ValueError("unknown_key:" + last)
-            vk = vk_map[last]
-        items = [key_item(m, 0, 0) for m in mods]
-        items.append(key_item(vk, 0, 0))
-        items.append(key_item(vk, 0, 2))
-        for m in reversed(mods):
-            items.append(key_item(m, 0, 2))
-        send(items)
-        return "key"
-    raise ValueError("unknown_action")
+        _fields_ = [("type", wintypes.DWORD), ("union", INPUTUNION)]
+
+    def unicode_key(char: str) -> None:
+        encoded = char.encode("utf-16-be")
+        for offset in range(0, len(encoded), 2):
+            unit = int.from_bytes(encoded[offset:offset + 2], "big")
+            inputs = (INPUT * 2)(INPUT(1, INPUTUNION(ki=KEYBDINPUT(0, unit, 4, 0, 0))),
+                                 INPUT(1, INPUTUNION(ki=KEYBDINPUT(0, unit, 6, 0, 0))))
+            user32.SendInput(2, inputs, ctypes.sizeof(INPUT))
+
+    for char in str(data.get("text", ""))[:65536]:
+        scan = user32.VkKeyScanW(ord(char))
+        if scan == -1 or ord(char) > 0xFFFF:
+            unicode_key(char)
+            continue
+        code = scan & 0xFF
+        shift = bool(scan & 0x100)
+        if shift:
+            user32.keybd_event(0x10, 0, 0, 0)
+        user32.keybd_event(code, 0, 0, 0)
+        user32.keybd_event(code, 0, 2, 0)
+        if shift:
+            user32.keybd_event(0x10, 0, 2, 0)
 
 
-def has_cloudflared_process():
-    try:
-        out = subprocess.run(["tasklist", "/FI", "IMAGENAME eq cloudflared.exe", "/NH"],
-                             capture_output=True, text=True, timeout=10).stdout.lower()
-        return "cloudflared.exe" in out
-    except Exception:
-        return False
+def send_wol(mac: str, broadcast: str = "255.255.255.255") -> None:
+    compact = re.sub(r"[^0-9a-fA-F]", "", mac)
+    if len(compact) != 12:
+        raise ValueError("Invalid MAC address")
+    packet = b"\xff" * 6 + bytes.fromhex(compact) * 16
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+        sock.sendto(packet, (broadcast or "255.255.255.255", 9))
 
 
-def start_tunnel():
-    """启动 Cloudflare 快速隧道（cloudflared.exe 存在时），把公网地址写到 tunnel_url.txt。"""
-    global _tunnel_proc
-    if not os.path.isfile(CLOUDFLARED):
-        return
-    if os.environ.get("DSH_REMOTE_TUNNEL", "1") == "0":
-        return
-    # bridge 重启时若上一次的 cloudflared 还活着且 URL 文件还在，直接复用，避免隧道地址每次重启都变
-    if tunnel_url() and has_cloudflared_process():
-        return
+def screens() -> list[dict[str, Any]]:
+    if os.name != "nt":
+        return [{"id": 0, "x": 0, "y": 0, "width": 1920, "height": 1080, "primary": True}]
+    class RECT(ctypes.Structure):
+        _fields_ = [("left", wintypes.LONG), ("top", wintypes.LONG), ("right", wintypes.LONG), ("bottom", wintypes.LONG)]
+    result = []
+    callback_type = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HMONITOR, wintypes.HDC, ctypes.POINTER(RECT), wintypes.LPARAM)
+    def callback(monitor: Any, _dc: Any, rect: Any, _data: Any) -> bool:
+        box = rect.contents
+        result.append({"id": len(result), "x": box.left, "y": box.top, "width": box.right - box.left,
+                       "height": box.bottom - box.top, "primary": len(result) == 0})
+        return True
+    ctypes.windll.user32.EnumDisplayMonitors(None, None, callback_type(callback), 0)
+    return result
 
-    def loop():
-        global _tunnel_proc
-        while True:
-            proc = None
+
+def screenshot(monitor: int = -1, width: int = 1280) -> bytes:
+    if os.name != "nt":
+        raise RuntimeError("Screenshots require Windows")
+    displays = screens()
+    selected = next((item for item in displays if item["id"] == monitor), None)
+    if selected:
+        x, y, shot_width, shot_height = selected["x"], selected["y"], selected["width"], selected["height"]
+    else:
+        x = ctypes.windll.user32.GetSystemMetrics(76)
+        y = ctypes.windll.user32.GetSystemMetrics(77)
+        shot_width = ctypes.windll.user32.GetSystemMetrics(78)
+        shot_height = ctypes.windll.user32.GetSystemMetrics(79)
+    width = max(160, min(int(width or shot_width), 2560))
+    height = max(1, round(shot_height * width / shot_width))
+    if dshstream.native_available():
+        target = CENTRAL_TOKEN_DIR / f"native-screen-{uuid.uuid4().hex}.jpg"
+        try:
+            result = subprocess.run([str(dshstream.NATIVE_EXE), "capture", "--x", str(x), "--y", str(y),
+                                     "--src-width", str(shot_width), "--src-height", str(shot_height),
+                                     "--width", str(width), "--height", str(height), "--output", str(target)],
+                                    capture_output=True, timeout=15, creationflags=CREATE_NO_WINDOW)
+            if result.returncode == 0 and target.is_file():
+                data = target.read_bytes()
+                if data.startswith(b"\xff\xd8"):
+                    return data
+        except (OSError, subprocess.SubprocessError):
+            pass
+        finally:
             try:
-                proc = subprocess.Popen(
-                    [CLOUDFLARED, "tunnel", "--url", "http://127.0.0.1:" + str(PORT), "--no-autoupdate"],
-                    stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, encoding="utf-8",
-                    errors="replace", bufsize=1,
-                    creationflags=0x08000000 if os.name == "nt" else 0)
-                _tunnel_proc = proc
-                url = ""
-                failed = False
-                for line in proc.stdout:
-                    if "429" in line or "failed" in line.lower():
-                        failed = True
-                    if not url:
-                        m = re.search(r"https://[a-zA-Z0-9.-]+\.trycloudflare\.com", line)
-                        if m:
-                            url = m.group(0)
-                            print("cloudflare tunnel:", url, flush=True)
-                            try:
-                                with open(TUNNEL_URL_FILE, "w", encoding="utf-8") as f:
-                                    f.write(url + "\n")
-                            except Exception:
-                                pass
-                proc.wait()
-                if failed and not url:
-                    time.sleep(50)
-            except Exception as exc:
-                print("tunnel error:", exc, flush=True)
-            finally:
-                _tunnel_proc = None
-                try:
-                    with open(TUNNEL_URL_FILE, "w", encoding="utf-8") as f:
-                        f.write("")
-                except Exception:
-                    pass
-                if proc is not None:
-                    try:
-                        proc.wait(timeout=3)
-                    except Exception:
-                        pass
-            time.sleep(8)
-    threading.Thread(target=loop, name="cloudflared-tunnel", daemon=True).start()
-
-
-
-# ---------- 交互式控制台（持久 shell 会话：cmd / powershell / bash） ----------
-def transcribe_pcm(raw_audio, rate=16000, channels=1, bits=16):
-    """PCM16 -> WAV -> Windows 中文语音识别，返回 {ok,text/error}。"""
-    wav_path = os.path.join(tempfile.gettempdir(), "dsh_stt_" + uuid.uuid4().hex + ".wav")
-    out_path = wav_path + ".txt"
-    try:
-        with wave.open(wav_path, "wb") as w:
-            w.setnchannels(channels)
-            w.setsampwidth(max(1, bits // 8))
-            w.setframerate(rate)
-            w.writeframes(raw_audio)
-        subprocess.run(
-            ["powershell.exe", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
-             "-File", STT_SCRIPT, "-Wav", wav_path],
-            capture_output=True, timeout=90)
-        text = ""
-        if os.path.exists(out_path):
-            with open(out_path, "r", encoding="utf-8", errors="replace") as f:
-                text = f.read().strip().lstrip("\ufeff").strip()
-        if text.startswith("ERR:"):
-            return {"ok": False, "error": text[4:]}
-        return {"ok": True, "text": text}
-    finally:
-        for p in (wav_path, out_path):
-            try:
-                os.remove(p)
-            except Exception:
+                target.unlink()
+            except OSError:
                 pass
+    script = r"""
+$X=[int]$env:DSH_SHOT_X
+$Y=[int]$env:DSH_SHOT_Y
+$W=[int]$env:DSH_SHOT_W
+$H=[int]$env:DSH_SHOT_H
+$OW=[int]$env:DSH_SHOT_OW
+$OH=[int]$env:DSH_SHOT_OH
+Add-Type -AssemblyName System.Drawing
+$src = New-Object System.Drawing.Bitmap $W,$H
+$g = [System.Drawing.Graphics]::FromImage($src)
+$g.CopyFromScreen($X,$Y,0,0,$src.Size)
+$bmp = New-Object System.Drawing.Bitmap $OW,$OH
+$g2 = [System.Drawing.Graphics]::FromImage($bmp)
+$g2.InterpolationMode = [System.Drawing.Drawing2D.InterpolationMode]::HighQualityBicubic
+$g2.DrawImage($src,0,0,$OW,$OH)
+$ms = New-Object System.IO.MemoryStream
+$codec = [System.Drawing.Imaging.ImageCodecInfo]::GetImageEncoders() | Where-Object {$_.MimeType -eq 'image/jpeg'}
+$ep = New-Object System.Drawing.Imaging.EncoderParameters 1
+$ep.Param[0] = New-Object System.Drawing.Imaging.EncoderParameter ([System.Drawing.Imaging.Encoder]::Quality),82L
+$bmp.Save($ms,$codec,$ep)
+[Console]::OpenStandardOutput().Write($ms.ToArray(),0,$ms.Length)
+$g.Dispose();$g2.Dispose();$src.Dispose();$bmp.Dispose();$ms.Dispose()
+"""
+    environment = os.environ.copy()
+    environment.update({"DSH_SHOT_X": str(x), "DSH_SHOT_Y": str(y), "DSH_SHOT_W": str(shot_width),
+                        "DSH_SHOT_H": str(shot_height), "DSH_SHOT_OW": str(width), "DSH_SHOT_OH": str(height)})
+    result = subprocess.run(["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", script],
+                            capture_output=True, timeout=15, creationflags=CREATE_NO_WINDOW, env=environment)
+    if result.returncode or not result.stdout.startswith(b"\xff\xd8"):
+        raise RuntimeError(result.stderr.decode("utf-8", "replace")[-500:] or "Screenshot failed")
+    return result.stdout
 
 
 class _Shell:
-    proc = None
-    buf = bytearray()
-    lock = threading.Lock()
-    kind = "cmd"
-    gen = 0
-    SHELLS = ("cmd", "powershell", "bash")
+    def __init__(self) -> None:
+        self.kind = "cmd"
+        self.proc: subprocess.Popen[bytes] | None = None
+        self.buf = ""
+        self.pos = 0
+        self.lock = threading.Lock()
 
-    @classmethod
-    def argv(cls, kind):
-        if kind == "powershell":
-            exe = shutil.which("pwsh") or shutil.which("powershell") or "powershell.exe"
-            return [exe, "-NoLogo", "-NoProfile", "-NoExit", "-Command",
-                    "[Console]::OutputEncoding=[System.Text.Encoding]::UTF8; $OutputEncoding=[System.Text.Encoding]::UTF8"]
-        if kind == "bash":
-            for cand in (r"C:\Program Files\Git\bin\bash.exe", r"C:\Program Files\Git\usr\bin\bash.exe"):
-                if os.path.exists(cand):
-                    return [cand, "--login", "-i"]
-            return [shutil.which("bash") or "bash", "-l"]
-        return ["cmd.exe", "/Q", "/K", "chcp 65001>nul"]
+    def start(self, kind: str) -> None:
+        self.close()
+        commands = {"cmd": ["cmd.exe"], "powershell": ["powershell.exe", "-NoLogo"], "bash": ["bash.exe"]}
+        if kind not in commands:
+            raise ValueError("Unsupported shell")
+        with self.lock:
+            self.kind = kind
+            self.buf = ""
+            self.pos = 0
+            self.proc = subprocess.Popen(commands[kind], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                         stderr=subprocess.STDOUT, creationflags=CREATE_NO_WINDOW)
+            threading.Thread(target=self._reader, args=(self.proc,), daemon=True).start()
 
-    @classmethod
-    def start(cls, kind="cmd"):
-        kind = kind if kind in cls.SHELLS else "cmd"
-        if cls.proc is not None and cls.proc.poll() is None:
-            if cls.kind == kind:
-                return True
-            cls.close()
-        cls.kind = kind
-        cls.buf = bytearray()
-        cls.gen += 1
-        try:
-            cls.proc = subprocess.Popen(
-                cls.argv(kind),
-                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                bufsize=0, cwd=os.path.expanduser("~"))
-        except Exception:
-            cls.proc = None
-            return False
-        def reader():
-            while True:
-                try:
-                    chunk = cls.proc.stdout.read(4096)
-                except Exception:
-                    break
-                if not chunk:
-                    break
-                with cls.lock:
-                    cls.buf.extend(chunk)
-        threading.Thread(target=reader, daemon=True).start()
-        return True
-
-    @classmethod
-    def write(cls, data, echo=True):
-        if cls.proc is None or cls.proc.poll() is not None:
-            if not cls.start(cls.kind):
-                return False
-        try:
-            # cmd.exe 的管道模式不会把输入回显到 stdout，这里补一份（客户端可用 echo:false 关掉自己回显）；
-            # PowerShell / Git Bash 自己会回显，不要重复。
-            if cls.kind == "cmd" and echo:
-                with cls.lock:
-                    cls.buf.extend(data.encode("utf-8"))
-            cls.proc.stdin.write(data.encode("utf-8"))
-            cls.proc.stdin.flush()
-            return True
-        except Exception:
-            return False
-
-    @classmethod
-    def read(cls, since):
-        with cls.lock:
-            total = len(cls.buf)
-            if since > total:
-                since = 0
-            chunk = bytes(cls.buf[since:total])
-        return chunk.decode("utf-8", "replace"), total
-
-    @classmethod
-    def close(cls):
-        p = cls.proc
-        cls.proc = None
-        if p is None:
+    def _reader(self, proc: subprocess.Popen[bytes]) -> None:
+        if proc.stdout is None:
             return
-        if p.poll() is None:
+        decoder = codecs.getincrementaldecoder("utf-8")("replace")
+        while True:
+            chunk = proc.stdout.read(4096)
+            if not chunk:
+                break
+            text = decoder.decode(chunk)
+            with self.lock:
+                self.buf += text
+                self.pos += len(text)
+                if len(self.buf) > 1000000:
+                    removed = len(self.buf) - 1000000
+                    self.buf = self.buf[removed:]
+        tail = decoder.decode(b"", final=True)
+        if tail:
+            with self.lock:
+                self.buf += tail
+                self.pos += len(tail)
+
+    def write(self, data: str, echo: bool = False) -> None:
+        with self.lock:
+            proc = self.proc
+        if not proc or proc.poll() is not None or not proc.stdin:
+            raise RuntimeError("Shell is not open")
+        proc.stdin.write(data.encode("utf-8"))
+        proc.stdin.flush()
+        if echo:
+            with self.lock:
+                self.buf += data
+                self.pos += len(data)
+
+    def read(self, since: int) -> dict[str, Any]:
+        with self.lock:
+            base = self.pos - len(self.buf)
+            since = max(base, min(int(since), self.pos))
+            return {"ok": True, "data": self.buf[since - base:], "shell": self.kind, "pos": self.pos}
+
+    def close(self) -> None:
+        with self.lock:
+            proc, self.proc = self.proc, None
+        if proc and proc.poll() is None:
+            proc.terminate()
             try:
-                if os.name == "nt":
-                    # 连同 shell 里启动的子进程一起结束（taskkill /T），避免留下后台命令
-                    subprocess.run(["taskkill", "/PID", str(p.pid), "/T", "/F"],
-                                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10)
-                else:
-                    p.terminate()
-            except Exception:
-                try:
-                    p.kill()
-                except Exception:
-                    pass
-            try:
-                p.wait(timeout=2)
-            except Exception:
-                pass
-
-# ---------- DSH RPC 短缓存：DSH 本机接口在大会话/高负载下可能 10~20s 才返回，列表/历史/统计做短缓存 ----------
-_RPC_LOCK = threading.Lock()
-_SESS_CACHE = {}    # (limit, archived) -> {"at": t, "data": ...}
-_HIST_CACHE = {}    # sid -> {"at": t, "data": ...}
-_MISC_CACHE = {}    # "name:sid[:extra]" -> {"at": t, "data": ...}
-_SESS_FL = {}       # 单飞锁，避免 DSH 卡住时一堆请求同时压过去
-_HIST_FL = {}
-_SESS_TTL = 60.0
-_HIST_TTL = 8.0
-_STALE_MAX = 12 * 3600.0   # 缓存数据最多兜底 12 小时；DSH 挂掉/卡死时手机仍能看到列表和历史
-_BG_RETRY_GAP = 120.0      # 后台刷新失败后 2 分钟内不再重试，避免把 DSH 压得更卡
-_RPC_CACHE_DIR = os.path.join(CENTRAL_TOKEN_DIR, "rpc-cache")
+                proc.wait(timeout=2)
+            except subprocess.TimeoutExpired:
+                proc.kill()
 
 
-def _cache_file(name):
-    return os.path.join(_RPC_CACHE_DIR, name)
+SHELL = _Shell()
 
 
-def _init_rpc_cache():
-    """把上次成功的结果从磁盘读回来：DSH 卡死/重启后，手机也能立刻看到最后的列表和历史。"""
+def stt(audio: bytes) -> str:
+    script = HERE / "stt.ps1"
+    if not script.is_file():
+        raise RuntimeError("Speech recognition script is missing")
+    with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as handle:
+        handle.write(audio)
+        path = handle.name
     try:
-        os.makedirs(_RPC_CACHE_DIR, exist_ok=True)
-    except Exception:
-        return
-    try:
-        for f in os.listdir(_RPC_CACHE_DIR):
-            p = os.path.join(_RPC_CACHE_DIR, f)
-            try:
-                raw = json.load(open(p, "r", encoding="utf-8"))
-            except Exception:
-                continue
-            at = float(raw.get("at") or 0)
-            data = raw.get("data")
-            if f.startswith("sessions_") and f.endswith(".json"):
-                parts = f[len("sessions_"):-len(".json")].split("_")
-                if len(parts) >= 2:
-                    try:
-                        key = (int(parts[0]), "_".join(parts[1:]))
-                    except Exception:
-                        continue
-                    with _RPC_LOCK:
-                        _SESS_CACHE[key] = {"at": at, "data": data, "busy": False, "fail_at": 0}
-            elif f.startswith("history_") and f.endswith(".json"):
-                sid = f[len("history_"):-len(".json")]
-                with _RPC_LOCK:
-                    _HIST_CACHE[sid] = {"at": at, "data": data, "busy": False, "fail_at": 0}
-    except Exception:
-        pass
-
-
-def _save_sessions_cache(key, data):
-    try:
-        os.makedirs(_RPC_CACHE_DIR, exist_ok=True)
-        limit, archived = key
-        name = "sessions_%d_%s.json" % (limit, re.sub(r"[^0-9a-zA-Z._-]", "_", str(archived)))
-        json.dump({"at": time.time(), "data": data}, open(_cache_file(name), "w", encoding="utf-8"))
-    except Exception:
-        pass
-
-
-def _save_history_cache(sid, data):
-    try:
-        os.makedirs(_RPC_CACHE_DIR, exist_ok=True)
-        name = "history_%s.json" % re.sub(r"[^0-9a-zA-Z._-]", "_", sid)
-        json.dump({"at": time.time(), "data": data}, open(_cache_file(name), "w", encoding="utf-8"))
-    except Exception:
-        pass
-
-
-def _misc_cached(key, ttl, fetch):
-    with _RPC_LOCK:
-        item = _MISC_CACHE.get(key)
-    if item is not None and time.time() - item["at"] < ttl:
-        return item["data"]
-    data = fetch()
-    with _RPC_LOCK:
-        _MISC_CACHE[key] = {"at": time.time(), "data": data}
-    return data
-
-
-def _fetch_sessions(limit, archived):
-    return dshapi.sessions(limit, archived=archived)
-
-
-def _spawn_sessions_refresh(key, limit, archived):
-    with _RPC_LOCK:
-        item = _SESS_CACHE.get(key)
-        if item is None:
-            return
-        now = time.time()
-        if item.get("busy"):
-            return
-        if now - item.get("fail_at", 0) < _BG_RETRY_GAP:
-            return
-        item["busy"] = True
-    threading.Thread(target=_refresh_sessions_bg, args=(limit, archived), daemon=True).start()
-
-
-def _sessions_cached(limit, archived):
-    key = (limit, archived)
-    with _RPC_LOCK:
-        item = _SESS_CACHE.get(key)
-    now = time.time()
-    if item is not None and item.get("data") is not None and now - item["at"] < _STALE_MAX:
-        # 有缓存就先回，绝不因 DSH 卡住而让手机干等
-        if now - item["at"] > 15:
-            _spawn_sessions_refresh(key, limit, archived)
-        return item["data"]
-    with _RPC_LOCK:
-        lock = _SESS_FL.setdefault(key, threading.Lock())
-    with lock:
-        with _RPC_LOCK:
-            item = _SESS_CACHE.get(key)
-            if item is not None and item.get("data") is not None and time.time() - item["at"] < _STALE_MAX:
-                return item["data"]
-            if item is not None and time.time() - item.get("fail_at", 0) < _BG_RETRY_GAP:
-                return None
+        result = subprocess.run(["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(script), path],
+                                capture_output=True, text=True, timeout=60, creationflags=CREATE_NO_WINDOW)
+        if result.returncode:
+            raise RuntimeError(result.stderr[-500:] or "Speech recognition failed")
+        return result.stdout.strip()
+    finally:
         try:
-            data = _fetch_sessions(limit, archived)
-        except Exception:
-            with _RPC_LOCK:
-                _SESS_CACHE[key] = {"at": 0, "data": None, "busy": False, "fail_at": time.time()}
-            return None
-        with _RPC_LOCK:
-            _SESS_CACHE[key] = {"at": time.time(), "data": data, "busy": False, "fail_at": 0}
-        _save_sessions_cache(key, data)
-        return data
-
-
-def _refresh_sessions_bg(limit, archived):
-    key = (limit, archived)
-    try:
-        data = _fetch_sessions(limit, archived)
-        with _RPC_LOCK:
-            _SESS_CACHE[key] = {"at": time.time(), "data": data, "busy": False, "fail_at": 0}
-        _save_sessions_cache(key, data)
-    except Exception:
-        with _RPC_LOCK:
-            item = _SESS_CACHE.get(key)
-            if item is not None:
-                item["busy"] = False
-                item["fail_at"] = time.time()
-
-
-def _load_history(sid, limit, before):
-    data = dshapi.messages(sid, limit, before)
-    if not before:
-        try:
-            pending = dshapi.pending_messages(sid, data.get("messages") or [])
-            if pending:
-                data["messages"] = (data.get("messages") or []) + pending
-        except Exception:
+            os.unlink(path)
+        except OSError:
             pass
-    return data
 
 
-def _spawn_history_refresh(sid, limit):
-    with _RPC_LOCK:
-        item = _HIST_CACHE.get(sid)
-        if item is None:
-            return
-        now = time.time()
-        if item.get("busy"):
-            return
-        if now - item.get("fail_at", 0) < _BG_RETRY_GAP:
-            return
-        item["busy"] = True
-    threading.Thread(target=_refresh_history_bg, args=(sid, limit), daemon=True).start()
+def client_platform(handler: BaseHTTPRequestHandler) -> str:
+    explicit = handler.headers.get("X-DSH-Client", "").casefold()
+    agent = handler.headers.get("User-Agent", "").casefold()
+    for platform in ("android", "harmony", "windows"):
+        if platform in explicit or platform in agent:
+            return platform
+    return "unknown"
 
 
-def _history_cached(sid, limit, before):
-    if before is not None:
-        return _load_history(sid, limit, before)
-    with _RPC_LOCK:
-        item = _HIST_CACHE.get(sid)
-    now = time.time()
-    if item is not None and item.get("data") is not None and now - item["at"] < _STALE_MAX:
-        if now - item["at"] > _HIST_TTL:
-            _spawn_history_refresh(sid, limit)
-        return item["data"]
-    with _RPC_LOCK:
-        lock = _HIST_FL.setdefault(sid, threading.Lock())
-    with lock:
-        with _RPC_LOCK:
-            item = _HIST_CACHE.get(sid)
-            if item is not None and item.get("data") is not None and time.time() - item["at"] < _STALE_MAX:
-                return item["data"]
-            if item is not None and time.time() - item.get("fail_at", 0) < _BG_RETRY_GAP:
-                return None
-        try:
-            data = _load_history(sid, limit, before)
-        except Exception:
-            with _RPC_LOCK:
-                _HIST_CACHE[sid] = {"at": 0, "data": None, "busy": False, "fail_at": time.time()}
-            return None
-        with _RPC_LOCK:
-            _HIST_CACHE[sid] = {"at": time.time(), "data": data, "busy": False, "fail_at": 0}
-        _save_history_cache(sid, data)
-        return data
-
-
-def _refresh_history_bg(sid, limit):
+def local_endpoints() -> list[dict[str, Any]]:
+    addresses = set()
     try:
-        data = _load_history(sid, limit, None)
-        with _RPC_LOCK:
-            _HIST_CACHE[sid] = {"at": time.time(), "data": data, "busy": False, "fail_at": 0}
-        _save_history_cache(sid, data)
-    except Exception:
-        with _RPC_LOCK:
-            item = _HIST_CACHE.get(sid)
-            if item is not None:
-                item["busy"] = False
-                item["fail_at"] = time.time()
-
-
-def _invalidate_sessions():
-    with _RPC_LOCK:
-        _SESS_CACHE.clear()
-
-
-def _invalidate_history(sid):
-    with _RPC_LOCK:
-        _HIST_CACHE.pop(sid, None)
-
-
-def _prewarm_caches():
-    """启动后先预取会话列表和最近几个会话的历史，避免手机第一次打开等 DSH 慢接口十几秒。"""
-    time.sleep(2.0)
-    try:
-        rows = _sessions_cached(60, "all") or []
-        sids = [r.get("id") for r in rows if isinstance(r, dict)][:3]
-        for sid in sids:
-            if not sid:
-                continue
-            try:
-                _history_cached(sid, 20, None)
-            except Exception:
-                pass
-    except Exception:
+        for item in socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET):
+            addresses.add(item[4][0])
+    except socket.gaierror:
         pass
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+            sock.connect(("192.0.2.1", 80))
+            addresses.add(sock.getsockname()[0])
+    except OSError:
+        pass
+    mac = ":".join(f"{(uuid.getnode() >> shift) & 0xff:02X}" for shift in range(40, -1, -8))
+    return [{"url": f"http://{ip}:{PORT}", "type": "lan", "ip": ip, "mac": mac}
+            for ip in sorted(addresses) if not ip.startswith(("127.", "169.254."))]
+
+
+def root_session(sid: str) -> str:
+    rows = dshapi.sessions(200)
+    return next((str(row.get("cwd", "")) for row in rows if row.get("id") == sid), "")
+
+
+def _path_within(root: str, requested: str) -> Path:
+    if len(root) > 1024 or len(requested) > 1024:
+        raise ValueError("Path is too long")
+    root_path = Path(root).resolve()
+    full = Path(requested)
+    if not full.is_absolute():
+        full = root_path / full
+    full = full.resolve()
+    if os.path.commonpath([str(root_path), str(full)]) != str(root_path):
+        raise PermissionError("Path escapes its allowed root")
+    return full
+
+
+def _apk_info() -> dict[str, Any]:
+    if not APK.is_file():
+        raise FileNotFoundError(APK)
+    manifest = ROOT / "android" / "AndroidManifest.xml"
+    code = 0
+    name = VERSION
+    if manifest.exists():
+        text = manifest.read_text(encoding="utf-8")
+        code_match = re.search(r"versionCode=[\"'](\d+)", text)
+        name_match = re.search(r"versionName=[\"']([^\"']+)", text)
+        code = int(code_match.group(1)) if code_match else 0
+        name = name_match.group(1) if name_match else VERSION
+    stat = APK.stat()
+    return {"ok": True, "versionCode": code, "versionName": name, "size": stat.st_size,
+            "sha256": dshapi.file_sha256(APK), "mtime": stat.st_mtime}
+
+
+class RequestDeduplicator:
+    def __init__(self) -> None:
+        self.lock = threading.Lock()
+        self.values: OrderedDict[tuple[str, str], tuple[float, dict[str, Any]]] = OrderedDict()
+
+    def get(self, sid: str, request_id: str) -> dict[str, Any] | None:
+        now = time.monotonic()
+        with self.lock:
+            key = (sid, request_id)
+            self.values = OrderedDict((k, v) for k, v in self.values.items() if now - v[0] < 600)
+            value = self.values.get(key)
+            if value:
+                self.values.move_to_end(key)
+                return value[1]
+            return None
+
+    def put(self, sid: str, request_id: str, result: dict[str, Any]) -> None:
+        if not request_id:
+            return
+        with self.lock:
+            self.values[(sid, request_id)] = (time.monotonic(), result)
+            self.values.move_to_end((sid, request_id))
+            while len(self.values) > 1024:
+                self.values.popitem(last=False)
+
+
+DEDUP = RequestDeduplicator()
+
+
+class ThreadPoolMixIn(ThreadingMixIn):
+    daemon_threads = True
+    block_on_close = False
+    max_workers = 64
+
+    def server_init(self) -> None:
+        self.executor = ThreadPoolExecutor(max_workers=self.max_workers, thread_name_prefix="bridge")
+        self.slots = threading.BoundedSemaphore(256)
+
+    def process_request(self, request: Any, client_address: Any) -> None:
+        if not self.slots.acquire(blocking=False):
+            try:
+                body = b'{"ok":false,"error":"overload"}'
+                request.sendall(b"HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\nContent-Length: " + str(len(body)).encode() + b"\r\nConnection: close\r\n\r\n" + body)
+                request.close()
+            except OSError:
+                pass
+            return
+        try:
+            self.executor.submit(self._process_in_pool, request, client_address)
+        except RuntimeError:
+            self.slots.release()
+            request.close()
+
+    def _process_in_pool(self, request: Any, client_address: Any) -> None:
+        try:
+            self.finish_request(request, client_address)
+        except Exception:
+            self.handle_error(request, client_address)
+        finally:
+            self.shutdown_request(request)
+            self.slots.release()
+
+    def server_close(self) -> None:
+        super().server_close()
+        if hasattr(self, "executor"):
+            self.executor.shutdown(wait=False, cancel_futures=True)
+
+
+class BridgeServer(ThreadPoolMixIn, ThreadingHTTPServer):
+    allow_reuse_address = True
+
+    def __init__(self, address: tuple[str, int], handler: type[BaseHTTPRequestHandler]) -> None:
+        self.server_init()
+        super().__init__(address, handler)
 
 
 class Handler(BaseHTTPRequestHandler):
-    server_version = "DSHBridge/0.2"
+    protocol_version = "HTTP/1.1"
+    server_version = "DSH-Remote/" + VERSION
 
-    def log_message(self, fmt, *args):
-        sys.stderr.write("bridge: " + (fmt % args) + "\n")
+    def setup(self) -> None:
+        super().setup()
+        self.connection.settimeout(5)
+        self.started = time.monotonic()
+        self.request_id = uuid.uuid4().hex[:16]
 
-    def send_json(self, obj, code=200):
-        body = json.dumps(obj, ensure_ascii=False).encode("utf-8")
-        self.send_response(code)
+    def parse_request(self) -> bool:
+        valid = super().parse_request()
+        if valid:
+            self.request_id = self.headers.get("X-Request-Id", self.request_id)[:100]
+        return valid
+
+    def end_headers(self) -> None:
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("X-Request-Id", self.request_id)
+        super().end_headers()
+
+    def log_message(self, fmt: str, *args: Any) -> None:
+        return
+
+    def log_request(self, code: int | str = "-", size: int | str = "-") -> None:
+        route = urlparse(self.path).path
+        METRICS.count("requests_total")
+        if isinstance(code, int) and code >= 400:
+            METRICS.count("errors_total")
+        METRICS.observe(route, (time.monotonic() - self.started) * 1000)
+
+    def send_json(self, value: Any, status: int = 200) -> None:
+        body = json.dumps(value, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        self.send_response(status)
         self.send_header("Content-Type", "application/json; charset=utf-8")
-        self.send_header("Content-Length", str(len(body)))
-        self.end_headers()
-        self.wfile.write(body)
-
-    def pair_allowed(self):
-        host = self.headers.get("Host") or ""
-        try:
-            hostname = urlparse("http://" + host).hostname
-            addr = self.client_address[0] if self.client_address else ""
-            return (hostname in ("127.0.0.1", "localhost", "::1")
-                    and ipaddress.ip_address(addr).is_loopback)
-        except Exception:
-            return False
-
-    def send_pair_page(self):
-        body = pairing_page_html().encode("utf-8")
-        self.send_response(200)
-        self.send_header("Content-Type", "text/html; charset=utf-8")
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")
         self.end_headers()
         self.wfile.write(body)
 
-    def authorized(self, query):
-        tok = self.headers.get("X-Bridge-Token") or query.get("t", [""])[0]
-        if tok != TOKEN:
+    def send_bytes(self, body: bytes, content_type: str, status: int = 200, filename: str = "") -> None:
+        self.send_response(status)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(len(body)))
+        if filename:
+            self.send_header("Content-Disposition", f"attachment; filename*=UTF-8''{quote(filename)}")
+        self.end_headers()
+        self.wfile.write(body)
+
+    def send_file(self, path: Path, content_type: str = "", filename: str = "") -> None:
+        size = path.stat().st_size
+        start, end = 0, size - 1
+        status = 200
+        range_header = self.headers.get("Range", "")
+        match = re.fullmatch(r"bytes=(\d*)-(\d*)", range_header)
+        if match:
+            if match.group(1):
+                start = int(match.group(1))
+                end = int(match.group(2)) if match.group(2) else size - 1
+            elif match.group(2):
+                start = max(0, size - int(match.group(2)))
+            end = min(size - 1, end)
+            if start > end or start >= size:
+                self.send_response(416)
+                self.send_header("Content-Range", f"bytes */{size}")
+                self.end_headers()
+                return
+            status = 206
+        length = max(0, end - start + 1)
+        self.send_response(status)
+        self.send_header("Content-Type", content_type or mimetypes.guess_type(path.name)[0] or "application/octet-stream")
+        self.send_header("Content-Length", str(length))
+        self.send_header("Accept-Ranges", "bytes")
+        if status == 206:
+            self.send_header("Content-Range", f"bytes {start}-{end}/{size}")
+        if filename:
+            self.send_header("Content-Disposition", f"attachment; filename*=UTF-8''{quote(filename)}")
+        self.end_headers()
+        with path.open("rb") as handle:
+            handle.seek(start)
+            remaining = length
+            while remaining:
+                chunk = handle.read(min(65536, remaining))
+                if not chunk:
+                    break
+                self.wfile.write(chunk)
+                remaining -= len(chunk)
+
+    def authorized(self) -> bool:
+        header = self.headers.get("X-Bridge-Token", "")
+        query = parse_qs(urlparse(self.path).query).get("t", [""])[0]
+        supplied = header or query
+        secret = os.environ.get("DSH_2FA_TOTP_SECRET", "")
+        if secret:
+            otp = self.headers.get("X-Bridge-OTP", "")
+            if not hmac.compare_digest(otp, _totp(secret)):
+                return False
+        return hmac.compare_digest(supplied, TOKEN)
+
+    def client_key(self) -> str:
+        source = self.client_address[0]
+        host = (self.headers.get("Host", "").split(":", 1)[0] or "").casefold()
+        if source == "127.0.0.1" and TUNNEL_HOST and host == TUNNEL_HOST.casefold():
+            forwarded = self.headers.get("CF-Connecting-IP", "")
+            try:
+                return "tunnel:" + str(ipaddress.ip_address(forwarded))
+            except ValueError:
+                return "tunnel:invalid"
+        return source
+
+    def pair_allowed(self) -> bool:
+        if self.client_address[0] != "127.0.0.1":
+            return False
+        proxy_headers = {"CF-Connecting-IP", "X-Forwarded-For", "X-Real-IP", "Forwarded"}
+        if any(name in self.headers for name in proxy_headers):
+            return False
+        host = self.headers.get("Host", "").casefold()
+        port = self.server.server_address[1]
+        return host in {f"127.0.0.1:{port}", f"localhost:{port}", f"[::1]:{port}"}
+
+    def require_auth(self) -> bool:
+        ip = self.client_key()
+        if not LIMITER.allowed(ip):
+            self.send_json({"ok": False, "error": "rate_limited"}, 429)
+            return False
+        if not self.authorized():
+            LIMITER.failed_auth(ip)
             self.send_json({"ok": False, "error": "unauthorized"}, 401)
             return False
         return True
 
-    def do_GET(self):
-        url = urlparse(self.path)
-        query = parse_qs(url.query)
-        if url.path == "/pair":
-            if not self.pair_allowed():
-                self.send_json({"ok": False, "error": "forbidden"}, 403)
-                return
-            self.send_pair_page()
-            return
-        if not self.authorized(query):
-            return
-        if url.path == "/api/ping":
-            self.send_json({"ok": True, "time": int(time.time()), "host": os.environ.get("COMPUTERNAME", ""),
-                            "clientPlatform": detect_client_platform(self.headers)})
-        elif url.path == "/api/status":
-            pid = dsh_pid()
-            self.send_json({"ok": True, "dshRunning": pid is not None, "dshPid": pid,
-                            "rpc": self._probe_rpc()})
-        elif url.path in ("/api/screen.jpg", "/api/screen.png"):
-            try:
-                monitor = int(query.get("monitor", ["-1"])[0] or -1)
-            except Exception:
-                monitor = -1
-            try:
-                maxw = float(query.get("w", ["1200"])[0] or 1200)
-            except Exception:
-                maxw = 1200
-            maxw = max(400.0, min(7680.0, maxw))
-            fmt = query.get("fmt", [""])[0].strip().lower()
-            if not fmt:
-                fmt = "png" if url.path.endswith(".png") else "jpeg"
-            data = screenshot(monitor, maxw, fmt)
-            if not data:
-                self.send_json({"ok": False, "error": "capture_failed"}, 500)
-                return
-            self.send_response(200)
-            self.send_header("Content-Type", "image/png" if fmt == "png" else "image/jpeg")
-            self.send_header("Content-Length", str(len(data)))
-            self.send_header("Cache-Control", "no-store")
-            self.end_headers()
-            self.wfile.write(data)
-        elif url.path == "/api/screens":
-            try:
-                self.send_json({"ok": True, "screens": list_screens()})
-            except Exception as exc:
-                self.send_json({"ok": False, "error": str(exc)}, 500)
-        elif url.path == "/api/endpoints":
-            try:
-                self.send_json({"ok": True, "endpoints": local_endpoints(), "tunnel": tunnel_url()})
-            except Exception as exc:
-                self.send_json({"ok": False, "error": str(exc)}, 500)
-        elif url.path == "/api/shell/read":
-            since = int(query.get("since", ["0"])[0] or 0)
-            data, total = _Shell.read(since)
-            self.send_json({"ok": True, "data": data, "pos": total, "shell": _Shell.kind,
-                            "gen": _Shell.gen,
-                            "running": _Shell.proc is not None and _Shell.proc.poll() is None})
-        elif url.path == "/api/dsh/sessions":
-            try:
-                limit = int(query.get("limit", ["60"])[0])
-                archived = query.get("archived", ["all"])[0]
-                rows = _sessions_cached(limit, archived)
-                if rows is None:
-                    self.send_json({"ok": False, "error": "dsh_busy"}, 502)
-                    return
-                self.send_json({"ok": True, "sessions": rows})
-            except Exception as exc:
-                self.send_json({"ok": False, "error": str(exc)}, 502)
-        elif url.path == "/api/dsh/history":
-            sid = query.get("sid", [""])[0]
-            if not sid:
-                self.send_json({"ok": False, "error": "sid_required"}, 400)
-                return
-            try:
-                limit = int(query.get("limit", ["60"])[0])
-                before = query.get("before", [""])[0]
-                before = int(before) if before else None
-                data = _history_cached(sid, limit, before)
-                if data is None:
-                    self.send_json({"ok": False, "error": "dsh_busy"}, 502)
-                    return
-                self.send_json({"ok": True, **data})
-            except Exception as exc:
-                self.send_json({"ok": False, "error": str(exc)}, 502)
-        elif url.path == "/api/dsh/generated":
-            sid = query.get("sid", [""])[0]
-            if not sid:
-                self.send_json({"ok": False, "error": "sid_required"}, 400)
-                return
-            try:
-                refresh = query.get("refresh", ["0"])[0] == "1"
-                files = _misc_cached("generated:" + sid + ":" + ("1" if refresh else "0"), 20.0,
-                                     lambda: dshapi.generated_files(sid, refresh))
-                self.send_json({"ok": True, "sid": sid, "files": files})
-            except Exception as exc:
-                self.send_json({"ok": False, "error": str(exc)}, 502)
-        elif url.path == "/api/dsh/trajectory":
-            sid = query.get("sid", [""])[0]
-            if not sid:
-                self.send_json({"ok": False, "error": "sid_required"}, 400)
-                return
-            try:
-                limit = int(query.get("limit", ["160"])[0] or 160)
-                data = dshapi.trajectory(sid, limit)
-                try:
-                    existing = []
-                    for t in (data.get("turns") or []):
-                        for it in (t.get("items") or []):
-                            if it.get("kind") == "user":
-                                existing.append({"role": "user", "text": it.get("text") or ""})
-                    data["pending"] = dshapi.pending_messages(sid, existing)
-                    st = dshapi.state(sid) or {}
-                    data["running"] = bool(st.get("running"))
-                    data["active"] = bool(st.get("active"))
-                except Exception:
-                    pass
-                self.send_json({"ok": True, **data})
-            except Exception as exc:
-                self.send_json({"ok": False, "error": str(exc)}, 502)
-        elif url.path == "/api/dsh/export":
-            sid = query.get("sid", [""])[0]
-            if not sid:
-                self.send_json({"ok": False, "error": "sid_required"}, 400)
-                return
-            try:
-                self.send_json({"ok": True, **dshapi.export_conversation(sid)})
-            except Exception as exc:
-                self.send_json({"ok": False, "error": str(exc)}, 502)
-        elif url.path == "/api/dsh/plugins":
-            try:
-                self.send_json({"ok": True, "bundles": dshapi.plugin_bundles()})
-            except Exception as exc:
-                self.send_json({"ok": False, "error": str(exc)}, 502)
-        elif url.path == "/api/dsh/stats":
-            sid = query.get("sid", [""])[0]
-            if not sid:
-                self.send_json({"ok": False, "error": "sid_required"}, 400)
-                return
-            try:
-                v = _misc_cached("stats:" + sid, 5.0, lambda: dshapi.session_stats(sid))
-                self.send_json({"ok": True, **v})
-            except Exception as exc:
-                self.send_json({"ok": False, "error": str(exc)}, 502)
-        elif url.path == "/api/dsh/search":
-            q = query.get("q", [""])[0].strip()
-            if not q:
-                self.send_json({"ok": True, "items": []})
-                return
-            try:
-                scan = int(query.get("scan", ["0"])[0] or 0)
-                items = dshapi.search_sessions(q, scan=scan)
-                self.send_json({"ok": True, "items": items})
-            except Exception as exc:
-                self.send_json({"ok": False, "error": str(exc)}, 502)
-        elif url.path == "/api/files/list":
-            root = query.get("root", [""])[0].strip()
-            path = query.get("path", ["."])[0]
-            sid = query.get("sid", [""])[0].strip()
-            try:
-                if root:
-                    sid = root_session(root)
-                    full = os.path.join(os.path.abspath(root), path if path not in (".", "") else "")
-                    if not os.path.abspath(full).startswith(os.path.abspath(root)):
-                        path = "."
-                if not sid:
-                    self.send_json({"ok": False, "error": "sid_or_root_required"}, 400)
-                    return
-                v = dshapi.ws_list(sid, path)
-                self.send_json({"ok": True, "sid": sid, "path": v.get("path"),
-                                "entries": v.get("entries") or [], "truncated": bool(v.get("truncated"))})
-            except Exception as exc:
-                self.send_json({"ok": False, "error": str(exc)}, 502)
-        elif url.path == "/api/files/read":
-            root = query.get("root", [""])[0].strip()
-            path = query.get("path", [""])[0]
-            sid = query.get("sid", [""])[0].strip()
-            try:
-                if root:
-                    sid = root_session(root)
-                if not sid or not path:
-                    self.send_json({"ok": False, "error": "sid_and_path_required"}, 400)
-                    return
-                v = dshapi.ws_read(sid, path)
-                text = v.get("text") or ""
-                self.send_json({"ok": True, "path": v.get("absolutePath"), "text": text[:200000],
-                                "lines": v.get("lines"), "bytes": v.get("bytes"), "eof": bool(v.get("eof"))})
-            except Exception as exc:
-                self.send_json({"ok": False, "error": str(exc)}, 502)
-        elif url.path == "/api/files/raw":
-            root = query.get("root", [""])[0].strip()
-            rel = query.get("path", [""])[0].strip()
-            if not root or not rel:
-                self.send_json({"ok": False, "error": "root_path_required"}, 400)
-                return
-            try:
-                root_abs = os.path.abspath(root)
-                full = os.path.abspath(os.path.join(root_abs, rel.replace("/", os.sep)))
-                if os.path.commonpath([root_abs, full]) != root_abs:
+    def query(self) -> dict[str, list[str]]:
+        return parse_qs(urlparse(self.path).query, max_num_fields=100)
+
+    def q1(self, key: str, default: str = "") -> str:
+        value = self.query().get(key, [default])[0]
+        if len(value) > 65536:
+            raise ValueError("Query value is too long")
+        return value
+
+    def body(self) -> dict[str, Any]:
+        try:
+            length = int(self.headers.get("Content-Length", "0"))
+        except ValueError as exc:
+            raise ValueError("Invalid content length") from exc
+        if length < 0 or length > MAX_BODY:
+            raise OverflowError("JSON body exceeds 16MB")
+        raw = self.rfile.read(length)
+        value = json.loads(raw.decode("utf-8")) if raw else {}
+        if not isinstance(value, dict):
+            raise ValueError("JSON body must be an object")
+        return value
+
+    def valid_sid(self, sid: str) -> str:
+        if not SID_RE.fullmatch(sid):
+            raise ValueError("Invalid session id")
+        return sid
+
+    def do_GET(self) -> None:
+        self._dispatch("GET")
+
+    def do_POST(self) -> None:
+        self._dispatch("POST")
+
+    def _dispatch(self, method: str) -> None:
+        route = urlparse(self.path).path
+        try:
+            if route in {"/pair", "/api/pair"}:
+                if not self.pair_allowed():
                     self.send_json({"ok": False, "error": "forbidden"}, 403)
-                    return
-                if not os.path.isfile(full):
-                    self.send_json({"ok": False, "error": "not_found"}, 404)
-                    return
-                with open(full, "rb") as f:
-                    data = f.read()
-                ctype = mimetypes.guess_type(full)[0] or "application/octet-stream"
-                self.send_response(200)
-                self.send_header("Content-Type", ctype)
-                self.send_header("Content-Length", str(len(data)))
-                self.send_header("Cache-Control", "no-store")
-                self.end_headers()
-                self.wfile.write(data)
-            except Exception as exc:
-                self.send_json({"ok": False, "error": str(exc)}, 500)
-        elif url.path == "/api/files/stat":
-            p = query.get("path", [""])[0].strip()
-            if not p:
-                self.send_json({"ok": False, "error": "path_required"}, 400)
-                return
-            try:
-                ap = os.path.abspath(os.path.expanduser(p))
-                st = os.stat(ap)
-                self.send_json({"ok": True, "path": ap, "name": os.path.basename(ap) or ap,
-                                "type": "directory" if os.path.isdir(ap) else "file",
-                                "size": st.st_size})
-            except Exception:
-                self.send_json({"ok": False, "error": "not_found"}, 404)
-        elif url.path == "/api/dsh/presets":
-            try:
-                v = dshapi.agent_presets()
-                self.send_json({"ok": True, "presets": v.get("presets") or []})
-            except Exception as exc:
-                self.send_json({"ok": False, "error": str(exc)}, 502)
-        elif url.path == "/api/dsh/context":
-            sid = query.get("sid", [""])[0] or None
-            try:
-                v = _misc_cached("context:" + (sid or "default"), 30.0, lambda: dshapi.context(sid))
-                self.send_json({"ok": True, **v})
-            except Exception as exc:
-                self.send_json({"ok": False, "error": str(exc)}, 502)
-        elif url.path == "/api/dsh/stream":
-            sid = query.get("sid", [""])[0]
-            if not sid:
-                self.send_json({"ok": False, "error": "sid_required"}, 400)
-                return
-            self.stream_follow(sid)
-        elif url.path == "/api/dsh/state":
-            sid = query.get("sid", [""])[0]
-            try:
-                self.send_json({"ok": True, "state": _misc_cached("state:" + sid, 2.0, lambda: dshapi.state(sid))})
-            except Exception as exc:
-                self.send_json({"ok": False, "error": str(exc)}, 502)
-        elif url.path == "/api/dsh/meme/image":
-            desc = query.get("desc", [""])[0]
-            path = query.get("path", [""])[0]
-            try:
-                img = dshapi.meme_image(desc=desc, path=path)
-            except Exception as exc:
-                self.send_json({"ok": False, "error": str(exc)}, 502)
-                return
-            if not img:
-                self.send_json({"ok": False, "error": "no_match"}, 404)
-                return
-            data, ctype = img
-            self.send_response(200)
-            self.send_header("Content-Type", ctype)
-            self.send_header("Content-Length", str(len(data)))
-            self.send_header("Cache-Control", "public, max-age=3600")
-            self.end_headers()
-            self.wfile.write(data)
-        elif url.path == "/api/dsh/memes":
-            q = query.get("q", [""])[0]
-            try:
-                limit = int(query.get("limit", ["60"])[0] or 60)
-                offset = int(query.get("offset", ["0"])[0] or 0)
-                rows = dshapi.meme_list(q, limit, offset)
-                self.send_json({"ok": True, "items": rows})
-            except Exception as exc:
-                self.send_json({"ok": False, "error": str(exc)}, 502)
-        elif url.path == "/api/apk/info":
-            apk = os.path.normpath(os.path.join(HERE, "..", "android", "DSHRemote-debug.apk"))
-            mf = os.path.normpath(os.path.join(HERE, "..", "android", "AndroidManifest.xml"))
-            if not os.path.isfile(apk):
-                self.send_json({"ok": False, "error": "apk_not_found"}, 404)
-                return
-            try:
-                manifest = open(mf, "r", encoding="utf-8").read()
-                vc = re.search(r'android:versionCode="(\d+)"', manifest)
-                vn = re.search(r'android:versionName="([^"]+)"', manifest)
-                with open(apk, "rb") as f:
-                    apk_bytes = f.read()
-                self.send_json({"ok": True,
-                                "versionCode": int(vc.group(1)) if vc else 0,
-                                "versionName": vn.group(1) if vn else "",
-                                "size": len(apk_bytes),
-                                "sha256": hashlib.sha256(apk_bytes).hexdigest(),
-                                "mtime": int(os.path.getmtime(apk))})
-            except Exception as exc:
-                self.send_json({"ok": False, "error": str(exc)}, 500)
-        elif url.path == "/api/apk":
-            apk = os.path.normpath(os.path.join(HERE, "..", "android", "DSHRemote-debug.apk"))
-            if not os.path.isfile(apk):
-                self.send_json({"ok": False, "error": "apk_not_found"}, 404)
-                return
-            with open(apk, "rb") as f:
-                data = f.read()
-            self.send_response(200)
-            self.send_header("Content-Type", "application/vnd.android.package-archive")
-            self.send_header("Content-Disposition", 'attachment; filename="DSHRemote-debug.apk"')
-            self.send_header("Content-Length", str(len(data)))
-            self.send_header("Cache-Control", "no-store")
-            self.end_headers()
-            self.wfile.write(data)
-        elif url.path == "/api/dsh/attachment":
-            aid = query.get("id", [""])[0]
-            try:
-                img = dshapi.attachment_bytes(aid)
-            except Exception as exc:
-                self.send_json({"ok": False, "error": str(exc)}, 502)
-                return
-            if not img:
-                self.send_json({"ok": False, "error": "not_found"}, 404)
-                return
-            data, ctype = img
-            self.send_response(200)
-            self.send_header("Content-Type", ctype)
-            self.send_header("Content-Length", str(len(data)))
-            self.send_header("Cache-Control", "public, max-age=3600")
-            self.end_headers()
-            self.wfile.write(data)
-        else:
-            self.send_json({"ok": False, "error": "not_found"}, 404)
-
-    def stream_follow(self, sid):
-        """SSE：把 session/follow 的事件推给手机（HTTP/1.0，无 Content-Length，连接关闭即结束）。"""
-        self.send_response(200)
-        self.send_header("Content-Type", "text/event-stream; charset=utf-8")
-        self.send_header("Cache-Control", "no-store")
-        self.send_header("Connection", "close")
-        self.end_headers()
-
-        def emit(obj):
-            self.wfile.write(("data: " + json.dumps(obj, ensure_ascii=False) + "\n\n").encode("utf-8"))
-            self.wfile.flush()
-
-        gen = None
-        try:
-            emit({"type": "open"})
-            gen = dshstream.follow(sid, timeout=90, assistant=True)
-            last_rev = None
-            for msg in gen:
-                kind = msg.get("type")
-                if kind == "item":
-                    v = msg.get("value")
-                    if isinstance(v, dict) and v.get("type") == "event":
-                        emit({"type": "event", "event": v.get("event")})
-                    elif isinstance(v, dict) and v.get("type") == "snapshot":
-                        emit({"type": "snapshot", "cursor": v.get("cursor")})
-                    elif isinstance(v, dict) and v.get("type") == "assistant-stream":
-                        frame = v.get("frame") or {}
-                        ft = frame.get("type")
-                        rev = frame.get("revision")
-                        if last_rev is not None and isinstance(rev, int) and rev != last_rev + 1:
-                            # 丢帧：让客户端丢掉已累积的半截文本
-                            emit({"type": "stream", "state": "reset"})
-                        if isinstance(rev, int):
-                            last_rev = rev
-                        if ft == "start":
-                            last_rev = rev if isinstance(rev, int) else None
-                            emit({"type": "stream", "state": "start",
-                                  "turn": frame.get("turn"), "step": frame.get("step")})
-                        elif ft == "chunk":
-                            ch = frame.get("chunk") or {}
-                            if ch.get("type") == "text-delta" and ch.get("text"):
-                                emit({"type": "delta", "text": ch.get("text")})
-                            elif ch.get("type") == "reasoning-delta" and ch.get("text"):
-                                emit({"type": "reasoning", "text": ch.get("text")})
-                        elif ft == "end":
-                            emit({"type": "stream", "state": "end",
-                                  "outcome": ((frame.get("outcome") or {}).get("kind"))})
-                elif kind == "error":
-                    emit({"type": "error", "error": msg.get("error")})
+                elif self.q1("data") == "1":
+                    self._pair_data()
                 else:
-                    break
+                    self._pair_page()
+                return
+            if not self.require_auth():
+                return
+            if method == "GET":
+                self._get(route)
+            else:
+                self._post_route(route)
+        except (BrokenPipeError, ConnectionError):
+            pass
+        except (ValueError, OverflowError) as exc:
+            self.send_json({"ok": False, "error": str(exc)}, 400)
+        except FileNotFoundError:
+            self.send_json({"ok": False, "error": "not_found"}, 404)
+        except PermissionError as exc:
+            self.send_json({"ok": False, "error": str(exc)}, 403)
+        except dshapi.DshError as exc:
+            status = 404 if exc.code == "not_found" else 400 if exc.code in {"rpc_error", "no_user_message", "invalid_attachment"} or exc.code.endswith("_not_supported") else 502
+            self.send_json({"ok": False, "error": exc.code if status == 502 else str(exc)}, status)
         except Exception as exc:
+            logging.getLogger("bridge").error(json.dumps({"ts": time.time(), "route": route, "method": method, "err": type(exc).__name__}))
+            self.send_json({"ok": False, "error": str(exc)[:500]}, 500)
+
+    def _get(self, route: str) -> None:
+        if route == "/api/backend":
+            self.send_json({"ok": True, "backend": ACTIVE_BACKEND, "backends": [
+                {"id": "dsh", "name": "DSH / DSH NEXT"},
+                {"id": "kimi", "name": "Kimi Code", "available": kimibackend.shutil_which("kimi") is not None},
+            ]})
+        elif route == "/api/ping":
+            self.send_json({"ok": True, "time": time.time(), "host": socket.gethostname(), "clientPlatform": client_platform(self)})
+        elif route == "/api/status":
+            pids = dshapi.dsh_pids()
+            rpc_ok = True
             try:
-                emit({"type": "error", "error": str(exc)[:200]})
-            except Exception:
+                dshapi.discover_authority()
+            except dshapi.DshError:
+                rpc_ok = False
+            self.send_json({"ok": True, "dshRunning": bool(pids), "dshPid": pids[0] if pids else 0, "rpc": rpc_ok})
+        elif route == "/api/endpoints":
+            self.send_json({"ok": True, "endpoints": local_endpoints()})
+        elif route == "/api/apk":
+            self.send_file(APK, "application/vnd.android.package-archive", APK.name)
+        elif route == "/api/apk/info":
+            self.send_json(_apk_info())
+        elif route == "/api/dsh/sessions":
+            limit = max(1, min(int(self.q1("limit", "60")), 200))
+            archived = self.q1("archived", "all")
+            if archived not in {"all", "exclude", "only"}:
+                raise ValueError("Invalid archived filter")
+            result = _sessions_cached(limit, archived)
+            self.send_json(result or {"ok": False, "error": "dsh_busy"}, 200 if result else 502)
+        elif route == "/api/dsh/history":
+            sid = self.valid_sid(self.q1("sid"))
+            limit = max(1, min(int(self.q1("limit", "60")), 200))
+            result = _history_cached(sid, limit, self.q1("before"))
+            self.send_json(result or {"ok": False, "error": "dsh_busy"}, 200 if result else 502)
+        elif route == "/api/dsh/presets":
+            self.send_json({"ok": True, "presets": dshapi.agent_presets()})
+        elif route == "/api/dsh/context":
+            sid = self.q1("sid")
+            if sid:
+                self.valid_sid(sid)
+            result = _misc_cached("context", sid, 30, lambda: self._context(sid))
+            self.send_json(result or {"ok": False, "error": "dsh_busy"}, 200 if result else 502)
+        elif route == "/api/dsh/state":
+            sid = self.valid_sid(self.q1("sid"))
+            result = _misc_cached("state", sid, 2, lambda: {"ok": True, "state": kimibackend.state(sid) if _is_kimi(sid) else dshapi.state(sid)})
+            self.send_json(result or {"ok": False, "error": "dsh_busy"}, 200 if result else 502)
+        elif route == "/api/dsh/stats":
+            sid = self.valid_sid(self.q1("sid"))
+            result = _misc_cached("stats", sid, 5, lambda: {"ok": True, "stats": kimibackend.stats(sid) if _is_kimi(sid) else dshapi.session_stats(sid)})
+            self.send_json(result or {"ok": False, "error": "dsh_busy"}, 200 if result else 502)
+        elif route == "/api/dsh/generated":
+            sid = self.valid_sid(self.q1("sid"))
+            refresh = self.q1("refresh")
+            if _is_kimi(sid):
+                raise dshapi.DshError("generated_not_supported", "generated_not_supported")
+            if refresh:
+                CACHE.invalidate(f"generated:{sid}")
+            result = _misc_cached("generated", sid, 20, lambda: {"ok": True, "sid": sid, "files": dshapi.generated_files(sid)})
+            self.send_json(result or {"ok": False, "error": "dsh_busy"}, 200 if result else 502)
+        elif route == "/api/dsh/trajectory":
+            sid = self.valid_sid(self.q1("sid"))
+            limit = max(1, min(int(self.q1("limit", "160")), 500))
+            turns = kimibackend.messages(sid, limit)[0] if _is_kimi(sid) else dshapi.trajectory(sid, limit)
+            with _PENDING_LOCK:
+                pending = list(_PENDING.get(sid, []))
+            state = kimibackend.state(sid) if _is_kimi(sid) else dshapi.state(sid)
+            self.send_json({"ok": True, "turns": turns, "pending": pending, **state})
+        elif route == "/api/dsh/search":
+            query = self.q1("q")
+            if len(query) > 512:
+                raise ValueError("Search query is too long")
+            items = dshapi.search_sessions(query, int(self.q1("scan", "0")))
+            try:
+                items.extend(kimibackend.search(query))
+            except dshapi.DshError:
                 pass
-        finally:
-            try:
-                if gen is not None:
-                    gen.close()
-            except Exception:
-                pass
-            try:
-                self.wfile.write(b": bye\n\n")
-                self.wfile.flush()
-            except Exception:
-                pass
-
-    def _probe_rpc(self):
-        try:
-            dshapi.rpc("session/list", timeout=5)
-            return True
-        except Exception:
-            return False
-
-    def do_POST(self):
-        url = urlparse(self.path)
-        query = parse_qs(url.query)
-        if not self.authorized(query):
-            return
-        length = int(self.headers.get("Content-Length") or 0)
-        raw = self.rfile.read(length) if length else b"{}"
-        ctype = str(self.headers.get("Content-Type") or "").lower()
-        if url.path == "/api/stt" and "application/octet-stream" in ctype:
-            try:
-                if not raw:
-                    self.send_json({"ok": False, "error": "empty_audio"}, 400)
-                    return
-                if len(raw) > 16 * 1024 * 1024:
-                    self.send_json({"ok": False, "error": "audio_too_large"}, 413)
-                    return
-                rate = int(query.get("rate", ["16000"])[0] or 16000)
-                channels = int(query.get("channels", ["1"])[0] or 1)
-                bits = int(query.get("bits", ["16"])[0] or 16)
-                result = transcribe_pcm(raw, rate, channels, bits)
-                self.send_json(result, 200 if result.get("ok") else 500)
-            except Exception as exc:
-                self.send_json({"ok": False, "error": str(exc)}, 502)
-            return
-        try:
-            payload = json.loads(raw.decode("utf-8") or "{}")
-        except Exception:
-            payload = {}
-
-        if url.path == "/api/stt":
-            try:
-                raw_audio = base64.b64decode(payload.get("data") or "")
-                if not raw_audio:
-                    self.send_json({"ok": False, "error": "empty_audio"}, 400)
-                    return
-                if len(raw_audio) > 16 * 1024 * 1024:
-                    self.send_json({"ok": False, "error": "audio_too_large"}, 413)
-                    return
-                rate = int(payload.get("rate") or 16000)
-                channels = int(payload.get("channels") or 1)
-                bits = int(payload.get("bits") or 16)
-                result = transcribe_pcm(raw_audio, rate, channels, bits)
-                self.send_json(result, 200 if result.get("ok") else 500)
-            except Exception as exc:
-                self.send_json({"ok": False, "error": str(exc)}, 502)
-            return
-
-        if url.path == "/api/launch":
-            if dsh_pid() is not None:
-                self.send_json({"ok": True, "already": True})
-                return
-            try:
-                launch_dsh()
-                self.send_json({"ok": True})
-            except Exception as exc:
-                self.send_json({"ok": False, "error": str(exc)}, 500)
-        elif url.path == "/api/exec":
-            cmd = (payload.get("cmd") or "").strip()
-            if not cmd:
-                self.send_json({"ok": False, "error": "empty"}, 400)
-                return
-            timeout = float(payload.get("timeout") or 25)
-            started = time.time()
-            try:
-                proc = subprocess.run(["cmd.exe", "/c", cmd], capture_output=True, timeout=timeout)
-                self.send_json({
-                    "ok": True,
-                    "code": proc.returncode,
-                    "stdout": proc.stdout.decode("utf-8", "replace")[-20000:],
-                    "stderr": proc.stderr.decode("utf-8", "replace")[-8000:],
-                    "ms": int((time.time() - started) * 1000),
-                })
-            except subprocess.TimeoutExpired:
-                self.send_json({"ok": False, "error": "timeout"}, 504)
-            except Exception as exc:
-                self.send_json({"ok": False, "error": str(exc)}, 500)
-        elif url.path == "/api/dsh/send":
-            sid = (payload.get("sid") or "").strip()
-            text = payload.get("text") or ""
-            mode = payload.get("mode") or "queue"
-            images = payload.get("images") or []
-            files = payload.get("files") or []
-            request_id = (payload.get("requestId") or "").strip() or None
-            if not text.strip() and not images and not files:
-                self.send_json({"ok": False, "error": "empty"}, 400)
-                return
-            try:
-                title = ""
-                cwd = ""
-                if not sid:
-                    # 没有 sid = 首页/新会话：必须新建会话，不能劫持到正在运行的旧会话
-                    cwd = payload.get("cwd") or ""
-                    sid = dshapi.create(cwd=(cwd or None),
-                                        agent_preset=(payload.get("agentPreset") or None),
-                                        attach_workspace=True)["sessionId"]
-                if mode == "auto":
-                    try:
-                        st = dshapi.state(sid) or {}
-                        mode = "steer" if st.get("running") else "queue"
-                    except Exception:
-                        mode = "queue"
-                provider = (payload.get("provider") or "").strip()
-                model = (payload.get("model") or "").strip()
-                effort = (payload.get("reasoningEffort") or "").strip() or None
-                if provider and model:
-                    try:
-                        dshapi.select_model(sid, provider, model, effort)
-                    except Exception:
-                        pass
-                receipts = []
-                for f in files:
-                    up = dshapi.upload_file(sid, f.get("name") or "file.bin", f.get("data") or "")
-                    receipts.append({"receiptId": up["receiptId"]})
-                try:
-                    r = dshapi.prompt(sid, text, mode, request_id=request_id, images=images, files=receipts)
-                except Exception:
-                    if mode == "steer":
-                        r = dshapi.prompt(sid, text, "queue", request_id=request_id, images=images, files=receipts)
-                    else:
-                        raise
-                self.send_json({"ok": True, "sid": sid, "title": title, "cwd": cwd,
-                                "accepted": bool(r.get("accepted")), "mode": mode})
-                _invalidate_history(sid)
-                _invalidate_sessions()
-            except Exception as exc:
-                self.send_json({"ok": False, "error": str(exc)}, 502)
-        elif url.path == "/api/dsh/new":
-            try:
-                cwd = (payload.get("cwd") or "").strip() or None
-                preset = (payload.get("agentPreset") or "").strip() or None
-                v = dshapi.create(cwd, preset, attach_workspace=True)
-                self.send_json({"ok": True, "sid": v.get("sessionId"), "agentPreset": v.get("agentPreset")})
-                _invalidate_sessions()
-            except Exception as exc:
-                self.send_json({"ok": False, "error": str(exc)}, 502)
-        elif url.path == "/api/dsh/rename":
-            sid = (payload.get("sid") or "").strip()
-            title = (payload.get("title") or "").strip()
-            try:
-                dshapi.rename(sid, title)
-                self.send_json({"ok": True})
-                _invalidate_sessions()
-            except Exception as exc:
-                self.send_json({"ok": False, "error": str(exc)}, 500)
-        elif url.path == "/api/shell/open":
-            kind = (payload.get("shell") or "cmd").strip().lower()
-            self.send_json({"ok": _Shell.start(kind), "shell": _Shell.kind})
-        elif url.path == "/api/shell/write":
-            data = payload.get("data") or ""
-            echo = payload.get("echo", True)
-            self.send_json({"ok": _Shell.write(data, echo=bool(echo))})
-        elif url.path == "/api/shell/close":
-            _Shell.close()
-            self.send_json({"ok": True})
-        elif url.path == "/api/client/exit":
-            # App 退出时调用：只清理 App 使用期间拉起的临时 shell 进程树；
-            # 不动 DSH 本体、cloudflared 隧道、freelane 代理等核心进程/文件
-            _Shell.close()
-            self.send_json({"ok": True})
-        elif url.path == "/api/wol":
-            mac = payload.get("mac") or ""
-            try:
-                targets = send_wol(mac, payload.get("broadcast"))
-                self.send_json({"ok": True, "mac": mac, "broadcast": targets})
-            except Exception as exc:
-                self.send_json({"ok": False, "error": str(exc)}, 400)
-        elif url.path == "/api/power":
-            try:
-                act = payload.get("action")
-                power_action(act)
-                self.send_json({"ok": True, "action": act})
-            except Exception as exc:
-                self.send_json({"ok": False, "error": str(exc)}, 400)
-        elif url.path == "/api/mouse":
-            try:
-                mouse_action(payload)
-                self.send_json({"ok": True})
-            except Exception as exc:
-                self.send_json({"ok": False, "error": str(exc)}, 400)
-        elif url.path == "/api/keyboard":
-            try:
-                keyboard_action(payload)
-                self.send_json({"ok": True})
-            except Exception as exc:
-                self.send_json({"ok": False, "error": str(exc)}, 400)
-        elif url.path == "/api/dsh/pin":
-            sid = (payload.get("sid") or "").strip()
-            on = bool(payload.get("on", True))
-            try:
-                v = dshapi.pin(sid, on)
-                self.send_json({"ok": True, "value": v})
-                _invalidate_sessions()
-            except Exception as exc:
-                self.send_json({"ok": False, "error": str(exc)}, 500)
-        elif url.path == "/api/dsh/archive":
-            sid = (payload.get("sid") or "").strip()
-            on = bool(payload.get("on", True))
-            try:
-                v = dshapi.archive(sid, on)
-                self.send_json({"ok": True, "value": v})
-                _invalidate_sessions()
-            except Exception as exc:
-                self.send_json({"ok": False, "error": str(exc)}, 500)
-        elif url.path == "/api/dsh/retry":
-            sid = (payload.get("sid") or "").strip()
-            if not sid:
-                self.send_json({"ok": False, "error": "sid_required"}, 400)
-                return
-            try:
-                text = dshapi.last_user_text(sid)
-                if not text:
-                    self.send_json({"ok": False, "error": "no_user_message"}, 404)
-                    return
-                dshapi.prompt(sid, text)
-                self.send_json({"ok": True, "text": text[:200]})
-                _invalidate_history(sid)
-            except Exception as exc:
-                self.send_json({"ok": False, "error": str(exc)}, 502)
-        elif url.path == "/api/dsh/feedback":
-            sid = (payload.get("sid") or "").strip()
-            mid = (payload.get("messageId") or "").strip()
-            rating = (payload.get("rating") or "").strip()
-            if not sid or not mid or rating not in ("positive", "negative"):
-                self.send_json({"ok": False, "error": "sid_messageId_rating_required"}, 400)
-                return
-            try:
-                self.send_json({"ok": True, "result": dshapi.feedback_put(sid, mid, rating, payload.get("note"))})
-            except Exception as exc:
-                self.send_json({"ok": False, "error": str(exc)}, 502)
-        elif url.path == "/api/dsh/preset":
-            sid = (payload.get("sid") or "").strip()
-            preset = (payload.get("preset") or "").strip()
-            if not sid or not preset:
-                self.send_json({"ok": False, "error": "sid_preset_required"}, 400)
-                return
-            try:
-                self.send_json({"ok": True, "result": dshapi.select_preset(sid, preset)})
-            except Exception as exc:
-                msg = str(exc)
-                if "already started" in msg:
-                    msg = "session_started"   # 首轮之后不能换 preset，只能新建会话
-                self.send_json({"ok": False, "error": msg}, 502)
-        elif url.path == "/api/dsh/model":
-            sid = (payload.get("sid") or "").strip()
-            provider = (payload.get("provider") or "").strip()
-            model = (payload.get("model") or "").strip()
-            effort = payload.get("reasoningEffort") or None
-            if not sid or not provider or not model:
-                self.send_json({"ok": False, "error": "sid_provider_model_required"}, 400)
-                return
-            try:
-                self.send_json({"ok": True, "selected": dshapi.select_model(sid, provider, model, effort)})
-                with _RPC_LOCK:
-                    _MISC_CACHE.pop("context:" + sid, None)
-                    _MISC_CACHE.pop("context:default", None)
-            except Exception as exc:
-                self.send_json({"ok": False, "error": str(exc)}, 502)
-        elif url.path == "/api/dsh/plugin":
-            name = (payload.get("name") or "").strip()
-            if not name:
-                self.send_json({"ok": False, "error": "name_required"}, 400)
-                return
-            try:
-                self.send_json({"ok": True, "result": dshapi.plugin_set_bundle(name, bool(payload.get("enabled")))})
-            except Exception as exc:
-                self.send_json({"ok": False, "error": str(exc)}, 502)
-        elif url.path == "/api/dsh/permission":
-            sid = (payload.get("sid") or "").strip()
-            preset = (payload.get("preset") or "").strip()
-            if not sid or not preset:
-                self.send_json({"ok": False, "error": "sid_preset_required"}, 400)
-                return
-            try:
-                self.send_json({"ok": True, "result": dshapi.set_permission(sid, preset)})
-                with _RPC_LOCK:
-                    _MISC_CACHE.pop("context:" + sid, None)
-                    _MISC_CACHE.pop("context:default", None)
-            except Exception as exc:
-                self.send_json({"ok": False, "error": str(exc)}, 502)
-        elif url.path == "/api/dsh/cancel":
-            sid = (payload.get("sid") or "").strip()
-            if not sid:
-                self.send_json({"ok": False, "error": "sid_required"}, 400)
-                return
-            try:
-                dshapi.cancel(sid)
-                self.send_json({"ok": True})
-            except Exception as exc:
-                self.send_json({"ok": False, "error": str(exc)}, 502)
+            self.send_json({"ok": True, "items": items})
+        elif route == "/api/dsh/export":
+            sid = self.valid_sid(self.q1("sid"))
+            text = kimibackend.export_conversation(sid) if _is_kimi(sid) else dshapi.export_conversation(sid)
+            self.send_bytes(text.encode("utf-8"), "text/plain; charset=utf-8", filename=f"dsh-{sid}.txt")
+        elif route == "/api/dsh/attachment":
+            path = dshapi.attachment_path(self.q1("id"))
+            self.send_file(path)
+        elif route == "/api/dsh/meme/image":
+            self.send_file(dshapi.match_meme(self.q1("desc"), self.q1("path")))
+        elif route == "/api/dsh/memes":
+            self.send_json({"ok": True, "items": dshapi.meme_list(self.q1("q"), int(self.q1("limit", "50")), int(self.q1("offset", "0")))})
+        elif route == "/api/files/list":
+            sid = self.valid_sid(self.q1("sid"))
+            path = self.q1("path")
+            value = kimibackend.ws_list(sid, path) if _is_kimi(sid) else dshapi.ws_list(sid, path)
+            if isinstance(value, dict):
+                self.send_json({"ok": True, "sid": sid, "path": path, **value})
+            else:
+                self.send_json({"ok": True, "sid": sid, "path": path, "entries": value, "truncated": False})
+        elif route == "/api/files/read":
+            sid = self.valid_sid(self.q1("sid"))
+            path = self.q1("path")
+            value = kimibackend.ws_read(sid, path) if _is_kimi(sid) else dshapi.ws_read(sid, path)
+            if isinstance(value, dict):
+                text = str(value.get("text", ""))[:200000]
+                self.send_json({"ok": True, "path": path, **value, "text": text, "lines": text.count("\n") + bool(text),
+                                "bytes": len(text.encode("utf-8")), "eof": value.get("eof", len(text) < 200000)})
+            else:
+                text = str(value or "")[:200000]
+                self.send_json({"ok": True, "path": path, "text": text, "lines": text.count("\n") + bool(text),
+                                "bytes": len(text.encode("utf-8")), "eof": len(text) < 200000})
+        elif route == "/api/files/raw":
+            path = _path_within(self.q1("root"), self.q1("path"))
+            self.send_file(path, filename=path.name)
+        elif route == "/api/files/stat":
+            path = Path(self.q1("path")).resolve()
+            stat = path.stat()
+            self.send_json({"ok": True, "path": str(path), "name": path.name,
+                            "type": "directory" if path.is_dir() else "file", "size": stat.st_size})
+        elif route == "/api/shell/read":
+            self.send_json(SHELL.read(int(self.q1("since", "0"))))
+        elif route == "/api/screens":
+            self.send_json({"ok": True, "screens": screens()})
+        elif route == "/api/screen.jpg":
+            self.send_bytes(screenshot(int(self.q1("monitor", "-1")), int(self.q1("w", "1280"))), "image/jpeg")
+        elif route == "/api/dsh/stream":
+            self._stream(self.valid_sid(self.q1("sid")))
+        elif route == "/api/dsh/plugins":
+            self.send_json({"ok": True, "plugins": dshapi.plugin_bundles()})
+        elif route == "/api/metrics":
+            snapshot = METRICS.snapshot()
+            if "text/plain" in self.headers.get("Accept", ""):
+                lines = []
+                for name, value in snapshot["counters"].items():
+                    lines.append(f"# TYPE dsh_remote_{name} counter")
+                    lines.append(f"dsh_remote_{name} {value}")
+                self.send_bytes(("\n".join(lines) + "\n").encode(), "text/plain; version=0.0.4")
+            else:
+                self.send_json(snapshot)
         else:
             self.send_json({"ok": False, "error": "not_found"}, 404)
 
+    def _context(self, sid: str) -> dict[str, Any]:
+        errors = []
+        try:
+            dsh_catalog = dshapi.model_catalog()
+        except dshapi.DshError as exc:
+            dsh_catalog = {}
+            errors.append(str(exc))
+        try:
+            kimi_catalog = kimibackend.model_catalog()
+        except dshapi.DshError as exc:
+            kimi_catalog = {}
+            errors.append(str(exc))
+        groups = []
+        groups.extend(kimi_catalog.get("groups", []) if isinstance(kimi_catalog, dict) else [])
+        groups.extend(dsh_catalog.get("groups", []) if isinstance(dsh_catalog, dict) else [])
+        catalog = dict(dsh_catalog) if isinstance(dsh_catalog, dict) else {}
+        catalog["groups"] = groups
+        backend = _backend(sid) if sid else ACTIVE_BACKEND
+        current: dict[str, Any] = {}
+        if backend == "kimi":
+            permission = {"options": [{"id": "manual", "name": "手动确认"}, {"id": "yolo", "name": "常规自动"}, {"id": "auto", "name": "全部自动"}], "defaultPreset": "yolo"}
+            permission_current = "yolo"
+            if sid:
+                summary = kimibackend.stats(sid)
+                current = {"provider": "kimi-code", "model": summary.get("model", "")}
+            elif groups and groups[0].get("models"):
+                first = groups[0]["models"][0]
+                current = {"provider": "kimi-code", "model": first["id"], "reasoningEffort": first.get("reasoning", {}).get("defaultEffort", "high")}
+        else:
+            permission = dshapi.permission_catalog()
+            permission_current = permission.get("defaultPreset", "") if isinstance(permission, dict) else ""
+            if sid:
+                projections = dshapi.projections(sid)
+                if isinstance(projections, dict):
+                    values = dshapi._projection_values(projections)
+                    selection = values.get("modelSelection") if isinstance(values.get("modelSelection"), dict) else {}
+                    candidate = selection.get("next") or selection.get("lastUsed") or projections.get("model")
+                    if isinstance(candidate, dict):
+                        current = candidate
+                    else:
+                        current = {"model": candidate or projections.get("modelId", ""), "provider": projections.get("provider", ""),
+                                   "reasoningEffort": projections.get("reasoningEffort", "")}
+                    permissions = values.get("permissions") if isinstance(values.get("permissions"), dict) else {}
+                    permission_current = permissions.get("currentValue") or projections.get("permission") or projections.get("permissionPreset") or ""
+            elif isinstance(catalog, dict) and isinstance(catalog.get("default"), dict):
+                current = catalog["default"]
+        model: dict[str, Any] = {"catalog": catalog, "current": current}
+        if errors:
+            model["error"] = "; ".join(errors)
+        return {"ok": True, "backend": backend, "model": model, "permission": {"catalog": permission, "current": permission_current}}
 
-def main():
-    print("DSH Remote bridge")
-    print("  token :", TOKEN)
-    print("  port  :", PORT)
-    print("  dsh   :", DSH_EXE)
-    try:
-        import freelane
-        freelane.start()
-        print("  free  : 127.0.0.1:18890 -> opencode free lane")
-    except Exception as exc:
-        print("  free  : proxy failed:", exc)
-    try:
-        start_tunnel()
-    except Exception as exc:
-        print("  tunnel: start failed:", exc)
-    server = ThreadingHTTPServer(("0.0.0.0", PORT), Handler)
+    def _post_route(self, route: str) -> None:
+        if route == "/api/stt":
+            length = int(self.headers.get("Content-Length", "0"))
+            if length > MAX_BODY:
+                raise OverflowError("Audio exceeds 16MB")
+            self.send_json({"ok": True, "text": stt(self.rfile.read(length))})
+            return
+        data = self.body()
+        if route == "/api/backend":
+            _set_backend(str(data.get("backend", "")))
+            self.send_json({"ok": True, "backend": ACTIVE_BACKEND})
+        elif route == "/api/launch":
+            exe = _find_dsh_exe()
+            if not exe:
+                raise FileNotFoundError("DSH executable")
+            command = [str(NSUDO), "-U:T", "-ShowWindowMode:Hide", str(exe)] if NSUDO.is_file() else [str(exe)]
+            subprocess.Popen(command, creationflags=CREATE_NO_WINDOW)
+            self.send_json({"ok": True})
+        elif route == "/api/exec":
+            command = str(data.get("cmd", ""))
+            if not command or len(command) > 65536:
+                raise ValueError("Invalid command")
+            result = subprocess.run(["cmd.exe", "/d", "/s", "/c", command], capture_output=True, text=True,
+                                    encoding="utf-8", errors="replace", timeout=60, creationflags=CREATE_NO_WINDOW)
+            self.send_json({"ok": result.returncode == 0, "exitCode": result.returncode,
+                            "output": (result.stdout + result.stderr)[-200000:]})
+        elif route == "/api/dsh/send":
+            self._send(data)
+        elif route == "/api/dsh/new":
+            session = kimibackend.create(str(data.get("cwd", "")), str(data.get("agentPreset", ""))) if ACTIVE_BACKEND == "kimi" else dshapi.create(str(data.get("cwd", "")), str(data.get("agentPreset", "")))
+            _register_backend(str(session["id"]), ACTIVE_BACKEND)
+            _refresh_sessions_bg()
+            self.send_json({"ok": True, "sid": session["id"], "agentPreset": data.get("agentPreset", ""), "session": session})
+        elif route == "/api/dsh/rename":
+            sid = self.valid_sid(str(data.get("sid", "")))
+            title = str(data.get("title", "")).strip()
+            if not title or len(title) > 500:
+                raise ValueError("Invalid title")
+            selected = kimibackend.rename(sid, title) if _is_kimi(sid) else dshapi.rename(sid, title)
+            _refresh_sessions_bg()
+            self.send_json({"ok": True})
+        elif route == "/api/dsh/pin":
+            sid = self.valid_sid(str(data.get("sid", "")))
+            if _is_kimi(sid):
+                raise dshapi.DshError("pin_not_supported", "pin_not_supported")
+            dshapi.pin(sid, bool(data.get("on")))
+            _refresh_sessions_bg()
+            self.send_json({"ok": True})
+        elif route == "/api/dsh/archive":
+            sid = self.valid_sid(str(data.get("sid", "")))
+            kimibackend.archive(sid, bool(data.get("on"))) if _is_kimi(sid) else dshapi.archive(sid, bool(data.get("on")))
+            _refresh_sessions_bg()
+            self.send_json({"ok": True})
+        elif route == "/api/dsh/retry":
+            sid = self.valid_sid(str(data.get("sid", "")))
+            text = kimibackend.last_user_text(sid) if _is_kimi(sid) else dshapi.last_user_text(sid)
+            if _is_kimi(sid):
+                kimibackend.prompt(sid, text, uuid.uuid4().hex, "queue")
+            else:
+                dshapi.prompt(sid, text, uuid.uuid4().hex)
+            _refresh_history_bg(sid)
+            self.send_json({"ok": True, "sid": sid})
+        elif route == "/api/dsh/cancel":
+            sid = self.valid_sid(str(data.get("sid", "")))
+            kimibackend.cancel(sid) if _is_kimi(sid) else dshapi.cancel(sid)
+            self.send_json({"ok": True})
+        elif route == "/api/dsh/model":
+            sid = self.valid_sid(str(data.get("sid", "")))
+            provider = str(data.get("provider", ""))
+            model = str(data.get("model", ""))
+            effort = str(data.get("reasoningEffort", ""))
+            if provider == "kimi-code" or model.startswith("kimi-code/"):
+                _set_backend("kimi")
+                selected = kimibackend.select_model(sid, model, effort) if _is_kimi(sid) else {"backend": "kimi", "model": model, "appliesTo": "new_sessions"}
+            elif _is_kimi(sid):
+                _set_backend("dsh")
+                selected = {"backend": "dsh", "provider": provider, "model": model, "appliesTo": "new_sessions"}
+            else:
+                _set_backend("dsh")
+                selected = dshapi.select_model(sid, provider, model, effort)
+            CACHE.invalidate("context:")
+            self.send_json({"ok": True, "selected": selected})
+        elif route == "/api/dsh/permission":
+            sid = self.valid_sid(str(data.get("sid", "")))
+            preset = str(data.get("preset", ""))
+            if not re.fullmatch(r"[0-9a-zA-Z_-]{1,100}", preset):
+                raise ValueError("Invalid permission preset")
+            selected = kimibackend.select_permission(sid, preset) if _is_kimi(sid) else dshapi.select_permission(sid, preset)
+            CACHE.invalidate("context:")
+            self.send_json({"ok": True, "selected": selected})
+        elif route == "/api/dsh/preset":
+            sid = self.valid_sid(str(data.get("sid", "")))
+            if _is_kimi(sid):
+                raise dshapi.DshError("preset_not_supported", "preset_not_supported")
+            self.send_json({"ok": True, "selected": dshapi.select_preset(sid, str(data.get("preset", "")))})
+        elif route == "/api/dsh/feedback":
+            sid = self.valid_sid(str(data.get("sid", "")))
+            if _is_kimi(sid):
+                raise dshapi.DshError("feedback_not_supported", "feedback_not_supported")
+            rating = str(data.get("rating", ""))
+            if rating not in {"positive", "negative"}:
+                raise ValueError("Invalid rating")
+            result = dshapi.feedback_put(self.valid_sid(str(data.get("sid", ""))), str(data.get("messageId", "")), rating, str(data.get("note", ""))[:2000])
+            self.send_json({"ok": True, "result": result})
+        elif route == "/api/dsh/plugin":
+            self.send_json({"ok": True, "result": dshapi.plugin_set_bundle(str(data.get("name", "")), bool(data.get("on")))})
+        elif route == "/api/shell/open":
+            SHELL.start(str(data.get("shell", "cmd")))
+            self.send_json({"ok": True, "shell": SHELL.kind})
+        elif route == "/api/shell/write":
+            SHELL.write(str(data.get("data", "")), bool(data.get("echo")))
+            self.send_json({"ok": True})
+        elif route == "/api/shell/close":
+            SHELL.close()
+            self.send_json({"ok": True})
+        elif route == "/api/client/exit":
+            SHELL.close()
+            self.send_json({"ok": True})
+        elif route == "/api/power":
+            action = str(data.get("action", ""))
+            power_action(action)
+            self.send_json({"ok": True, "action": action})
+        elif route == "/api/mouse":
+            mouse_action(data)
+            self.send_json({"ok": True})
+        elif route == "/api/keyboard":
+            keyboard_action(data)
+            self.send_json({"ok": True})
+        elif route == "/api/wol":
+            send_wol(str(data.get("mac", "")), str(data.get("broadcast", "255.255.255.255")))
+            self.send_json({"ok": True})
+        else:
+            self.send_json({"ok": False, "error": "not_found"}, 404)
+
+    def _send(self, data: dict[str, Any]) -> None:
+        text = str(data.get("text", ""))
+        if len(text.encode("utf-8")) > 65536:
+            raise ValueError("Message text exceeds 64KB")
+        if not text.strip() and not data.get("images") and not data.get("files"):
+            raise ValueError("Message is empty")
+        sid = str(data.get("sid", ""))
+        request_id = str(data.get("requestId", ""))[:100]
+        if sid:
+            self.valid_sid(sid)
+            cached = DEDUP.get(sid, request_id) if request_id else None
+            if cached:
+                self.send_json(cached)
+                return
+        else:
+            session = kimibackend.create(str(data.get("cwd", "")), str(data.get("agentPreset", ""))) if ACTIVE_BACKEND == "kimi" else dshapi.create(str(data.get("cwd", "")), str(data.get("agentPreset", "")))
+            sid = str(session["id"])
+            _register_backend(sid, ACTIVE_BACKEND)
+        provider = str(data.get("provider", ""))
+        model = str(data.get("model", ""))
+        effort = str(data.get("reasoningEffort", ""))
+        if provider or model:
+            if _is_kimi(sid):
+                kimibackend.select_model(sid, model, effort)
+            else:
+                dshapi.select_model(sid, provider, model, effort)
+        mode = str(data.get("mode", "auto"))
+        if mode == "auto":
+            running = kimibackend.state(sid).get("running") if _is_kimi(sid) else dshapi.state(sid).get("running")
+            mode = "steer" if running else "queue"
+        if mode not in {"queue", "steer"}:
+            raise ValueError("Invalid send mode")
+        receipts = []
+        for item in data.get("files", []):
+            if isinstance(item, dict) and "data" in item:
+                raw = base64_decode(str(item["data"]))
+                if _is_kimi(sid):
+                    name = re.sub(r"[^0-9a-zA-Z_.-]", "_", str(item.get("name", "upload.bin"))[:255]) or "upload.bin"
+                    directory = CENTRAL_TOKEN_DIR / "uploads" / sid
+                    directory.mkdir(parents=True, exist_ok=True)
+                    target = directory / f"{request_id or uuid.uuid4().hex}-{name}"
+                    temporary = target.with_suffix(".tmp")
+                    temporary.write_bytes(raw)
+                    os.replace(temporary, target)
+                    receipts.append({"type": "file", "path": str(target), "name": name, "media_type": str(item.get("mediaType", "application/octet-stream")), "size": len(raw)})
+                else:
+                    receipts.append(dshapi.upload_file(sid, str(item.get("name", "upload.bin"))[:255], raw))
+            else:
+                receipts.append(item)
+        accepted = kimibackend.prompt(sid, text, request_id or uuid.uuid4().hex, mode, data.get("images") or [], receipts) if _is_kimi(sid) else dshapi.prompt(sid, text, request_id, mode, data.get("images") or [], receipts, provider, model, effort)
+        result = {"ok": True, "sid": sid, "title": text[:80], "cwd": str(data.get("cwd", "")),
+                  "accepted": accepted if accepted is not None else True, "mode": mode}
+        accepted_ok = accepted is not False and (not isinstance(accepted, dict) or accepted.get("accepted", True) is not False)
+        DEDUP.put(sid, request_id, result)
+        with _PENDING_LOCK:
+            _PENDING[sid] = [row for row in _PENDING[sid] if row.get("requestId") != request_id]
+            if mode == "queue" and accepted_ok:
+                _PENDING[sid].append({"requestId": request_id, "text": text, "mode": mode, "createdAt": time.time()})
+                del _PENDING[sid][:-100]
+            if not _PENDING[sid]:
+                _PENDING.pop(sid, None)
+        CACHE.merge_history(sid, {"role": "user", "seq": time.time_ns(), "messageId": request_id,
+                                  "requestId": request_id, "text": text, "images": data.get("images") or [], "files": receipts})
+        _refresh_history_bg(sid)
+        _refresh_sessions_bg()
+        self.send_json(result)
+
+    def _stream(self, sid: str) -> None:
+        with _STREAMS_LOCK:
+            previous = _STREAMS.get(sid)
+            if previous:
+                previous.set()
+            stop = threading.Event()
+            _STREAMS[sid] = stop
+        METRICS.count("sse_connections_active")
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream")
+        self.send_header("Cache-Control", "no-cache")
+        self.send_header("Connection", "keep-alive")
+        self.end_headers()
+        events: queue.Queue[dict[str, Any] | Exception] = queue.Queue(maxsize=256)
+        def reader() -> None:
+            try:
+                source = kimibackend.follow(sid) if _is_kimi(sid) else dshstream.follow(sid)
+                for frame in source:
+                    if stop.is_set():
+                        break
+                    encoded = json.dumps(frame, ensure_ascii=False)
+                    if len(encoded.encode("utf-8")) > 262144:
+                        frame = {"type": "error", "error": "Stream frame exceeds 256KB"}
+                    events.put(frame)
+            except Exception as exc:
+                events.put(exc)
+            else:
+                if not stop.is_set():
+                    events.put(dshapi.DshError("DSH stream ended"))
+        thread = threading.Thread(target=reader, name=f"sse-{sid}", daemon=True)
+        thread.start()
+        try:
+            while not stop.is_set():
+                try:
+                    frame = events.get(timeout=15)
+                except queue.Empty:
+                    self.wfile.write(b": keep-alive\n\n")
+                    self.wfile.flush()
+                    continue
+                if isinstance(frame, Exception):
+                    frame = {"type": "error", "error": "dsh_stream_disconnected"}
+                if frame.get("type") == "turn/end":
+                    with _PENDING_LOCK:
+                        if _PENDING.get(sid):
+                            _PENDING[sid].pop(0)
+                        if not _PENDING.get(sid):
+                            _PENDING.pop(sid, None)
+                    _refresh_history_bg(sid)
+                self.wfile.write(("data: " + json.dumps(frame, ensure_ascii=False) + "\n\n").encode("utf-8"))
+                self.wfile.flush()
+                if isinstance(frame, Exception):
+                    break
+        finally:
+            stop.set()
+            self.close_connection = True
+            with _STREAMS_LOCK:
+                if _STREAMS.get(sid) is stop:
+                    del _STREAMS[sid]
+            METRICS.count("sse_connections_active", -1)
+            thread.join(timeout=5)
+
+    def _pair_data(self) -> None:
+        servers = [item["url"] for item in local_endpoints()]
+        tunnel = HERE / "tunnel_url.txt"
+        if tunnel.is_file():
+            url = tunnel.read_text(encoding="utf-8").strip().rstrip("/")
+            if url.startswith("https://"):
+                servers.append(url)
+        payload = {"type": "dsh-remote-pair", "v": 1, "token": TOKEN, "servers": servers}
+        self.send_json({"ok": True, "servers": servers, "token": TOKEN, "payload": json.dumps(payload, ensure_ascii=False),
+                        "qr": qrcodegen.QrCode(json.dumps(payload, ensure_ascii=False)).data_uri()})
+
+    def _pair_page(self) -> None:
+        page = """<!doctype html><html lang=zh-CN><head><meta charset=utf-8><meta name=viewport content='width=device-width,initial-scale=1'>
+<title>DSH Remote 配对</title><style>body{font:16px system-ui;background:#f4f6fa;color:#172033;max-width:680px;margin:40px auto;padding:20px}section{background:white;border-radius:20px;padding:28px;box-shadow:0 8px 30px #2341}img{display:block;width:min(100%,360px);margin:20px auto}code,button{font:inherit}code{display:block;overflow-wrap:anywhere;background:#eef2f8;padding:12px;border-radius:8px;margin:8px 0}button{border:0;background:#356fe5;color:white;padding:12px 18px;border-radius:10px;margin:5px;cursor:pointer}input{width:100%;padding:10px;box-sizing:border-box}</style></head><body><section><h1>DSH Remote</h1><p>在 Android 客户端中选择“扫码连接”，或复制服务器地址和令牌。</p><img id=qr alt=配对二维码><div id=servers></div><h3>令牌</h3><code id=token></code><button onclick=copyToken()>复制令牌</button><p>请勿将二维码或令牌发送给不受信任的人。</p></section><script>
+let token='';async function load(){let r=await fetch('?data=1');let d=await r.json();token=d.token;document.getElementById('qr').src=d.qr;document.getElementById('token').textContent=token;for(const s of d.servers){let c=document.createElement('code');c.textContent=s;document.getElementById('servers').appendChild(c);let b=document.createElement('button');b.textContent='复制服务器地址';b.onclick=()=>navigator.clipboard.writeText(s);document.getElementById('servers').appendChild(b)}}function copyToken(){navigator.clipboard.writeText(token)}load().catch(e=>document.body.textContent=e)</script></body></html>"""
+        self.send_bytes(page.encode("utf-8"), "text/html; charset=utf-8")
+
+
+def _totp(secret: str) -> str:
+    import base64
+    normalized = secret.strip().replace(" ", "").upper()
+    key = base64.b32decode(normalized + "=" * (-len(normalized) % 8))
+    counter = int(time.time() // 30)
+    digest = hmac.new(key, struct.pack(">Q", counter), hashlib.sha1).digest()
+    offset = digest[-1] & 15
+    return f"{(struct.unpack('>I', digest[offset:offset + 4])[0] & 0x7fffffff) % 1000000:06d}"
+
+
+def base64_decode(value: str) -> bytes:
+    import base64
+    if value.startswith("data:") and "," in value:
+        value = value.split(",", 1)[1]
+    return base64.b64decode(value, validate=True)
+
+
+def configure_logging() -> None:
+    logger = logging.getLogger("bridge")
+    logger.setLevel(logging.INFO)
+    handler = RotatingFileHandler(HERE / "bridge.out.log", maxBytes=5 * 1024 * 1024, backupCount=3, encoding="utf-8")
+    handler.setFormatter(logging.Formatter("%(message)s"))
+    logger.addHandler(handler)
+
+
+def start_tunnel() -> None:
+    executable = HERE / "cloudflared.exe"
+    if os.environ.get("DSH_LAN_ONLY") == "1" or not executable.is_file():
+        return
+    url_file = HERE / "tunnel_url.txt"
+    def run() -> None:
+        process = subprocess.Popen([str(executable), "tunnel", "--url", f"http://127.0.0.1:{PORT}", "--no-autoupdate"],
+                                   stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True, encoding="utf-8", errors="replace",
+                                   creationflags=CREATE_NO_WINDOW)
+        if process.stderr is None:
+            return
+        for line in process.stderr:
+            match = re.search(r"https://[-a-z0-9]+\.trycloudflare\.com", line)
+            if match:
+                global TUNNEL_HOST
+                TUNNEL_HOST = urlparse(match.group(0)).hostname or ""
+                _atomic_text(url_file, match.group(0) + "\n")
+    threading.Thread(target=run, name="cloudflared", daemon=True).start()
+
+
+def _atomic_text(path: Path, text: str) -> None:
+    temporary = path.with_suffix(".tmp")
+    temporary.write_text(text, encoding="utf-8")
+    os.replace(temporary, path)
+
+
+def main() -> None:
+    configure_logging()
+    if os.environ.get("DSH_FREELANE") == "1" and (HERE / "freelane.py").is_file():
+        subprocess.Popen([sys.executable, str(HERE / "freelane.py")], creationflags=CREATE_NO_WINDOW)
+    start_tunnel()
     _init_rpc_cache()
-    threading.Thread(target=_prewarm_caches, daemon=True).start()
+    _prewarm_caches()
+    server = BridgeServer(("0.0.0.0", PORT), Handler)
+    def stop(_signum: int = 0, _frame: Any = None) -> None:
+        threading.Thread(target=server.shutdown, daemon=True).start()
+    signal.signal(signal.SIGTERM, stop)
+    if hasattr(signal, "SIGBREAK"):
+        signal.signal(signal.SIGBREAK, stop)
     try:
-        server.serve_forever()
+        server.serve_forever(poll_interval=.5)
     except KeyboardInterrupt:
-        print("bye")
+        pass
+    finally:
+        SHELL.close()
+        kimibackend.KIMI.stop()
+        server.server_close()
 
 
 if __name__ == "__main__":

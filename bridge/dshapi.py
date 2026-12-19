@@ -1,1168 +1,685 @@
-# -*- coding: utf-8 -*-
-"""直接调本地 DeepSeek Harness 的 /api 接口（cookie 鉴权 + typert RPC 信封）。
+# SPDX-License-Identifier: Apache-2.0
+"""Standard-library client for the local DeepSeek Harness/DSH NEXT RPC API."""
+from __future__ import annotations
 
-接口形状来自 asar 里的 descriptor：
-  /dsh/node_modules/@deepseek-ai/dsh-api-session-controller/lib/typert.host.js
-所有 session/* 接口都只有一个参数 request，且必须 with_request=False。
-"""
-import base64, hashlib, hmac, json, os, re, threading, time, urllib.parse, urllib.request, uuid
+import base64
+import csv
+import hashlib
+import io
+import http.client
+import json
+import os
+from pathlib import Path
+import re
+import socket
+import subprocess
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
+from typing import Any
+from urllib import error, request
+import uuid
 
-AUTH = os.environ.get("DSH_AUTHORITY", "")
-_AUTH_AT = 0.0
-
-
-def _candidate_authorities():
-    """DSH 进程所有本机 LISTENING 端口（同一进程里插件也会开自己的端口，比如 Our Free Model 网关 8326）。"""
-    import subprocess
-    out = []
-    try:
-        pids = set()
-        for image in ("DeepSeek Harness.exe", "DSH NEXT.exe"):
-            tl = subprocess.run(["tasklist", "/FI", "IMAGENAME eq " + image, "/FO", "CSV", "/NH"],
-                                capture_output=True, text=True, timeout=15).stdout
-            for line in tl.splitlines():
-                parts = [p.strip('"') for p in line.split(",")]
-                if len(parts) >= 2 and parts[0].lower() == image.lower():
-                    pids.add(parts[1])
-        if not pids:
-            return out
-        ns = subprocess.run(["netstat", "-ano"], capture_output=True, text=True, timeout=20).stdout
-        for line in ns.splitlines():
-            parts = line.split()
-            if len(parts) >= 5 and parts[0] == "TCP" and parts[3] == "LISTENING" and parts[4] in pids:
-                host, _, port = parts[1].rpartition(":")
-                if host in ("127.0.0.1", "0.0.0.0", "[::1]"):
-                    cand = "127.0.0.1:" + port
-                    if cand not in out:
-                        out.append(cand)
-    except Exception:
-        return out
-    return out
+DSH_HOME = Path.home() / ".dsh"
+CREDENTIALS = DSH_HOME / ".credentials.yaml"
+PROCESS_NAMES = ("DSH NEXT.exe", "DeepSeek Harness.exe")
+CREATE_NO_WINDOW = 0x08000000
 
 
-def _cookie_for(a):
-    secret = _secret()
-    name = "dsh-auth-" + _b64(hashlib.sha256(a.encode()).digest())
-    now = int(time.time() * 1000)
-    body = _b64(json.dumps({"version": 1, "authority": a, "issuedAt": now,
-                            "expiresAt": now + 86400000}, separators=(",", ":")).encode())
-    sig = _b64(hmac.new(secret, body.encode(), hashlib.sha256).digest())
-    return name + "=v1." + body + "." + sig
+class DshError(RuntimeError):
+    def __init__(self, message: str, code: str = "dsh_busy") -> None:
+        super().__init__(message)
+        self.code = code
 
 
-def _probe_authority(a):
-    """用 session/list 探测这个端口是不是 DSH 的正式 RPC 服务（排除插件自己的网关端口）。"""
-    try:
-        env = {"type": "client-request", "rpcId": uuid.uuid4().hex,
-               "method": "session/list", "payload": {"args": {"_request": {}}}}
-        req = urllib.request.Request("http://" + a + "/api/session/list", method="POST")
-        req.add_header("Cookie", _cookie_for(a))
-        req.add_header("Content-Type", "application/json")
-        req.data = json.dumps(env).encode()
-        with urllib.request.urlopen(req, timeout=15) as r:
-            data = json.loads(r.read().decode("utf-8"))
-            return bool((data.get("result") or {}).get("ok"))
-    except Exception:
-        return False
+class CircuitBreaker:
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._states: dict[str, list[float | int]] = {}
+
+    def before(self, method: str) -> None:
+        with self._lock:
+            failures, opened, probe = self._states.get(method, [0, 0.0, 0])
+            if opened and time.monotonic() - float(opened) < 20:
+                if probe:
+                    raise DshError(f"Circuit open for {method}")
+                self._states[method] = [failures, opened, 1]
+
+    def success(self, method: str) -> None:
+        with self._lock:
+            self._states.pop(method, None)
+
+    def failure(self, method: str) -> None:
+        with self._lock:
+            failures, _, _ = self._states.get(method, [0, 0.0, 0])
+            failures = int(failures) + 1
+            self._states[method] = [failures, time.monotonic() if failures >= 3 else 0.0, 0]
 
 
-def discover_authority():
-    """DSH 每次启动端口都会变；多个本机监听端口里只认能通过 session/list 鉴权的那个。"""
-    for cand in _candidate_authorities():
-        if _probe_authority(cand):
-            return cand
-    return None
+_RPC_SEMAPHORE = threading.BoundedSemaphore(2)
+_BREAKER = CircuitBreaker()
+_AUTH_LOCK = threading.Lock()
+_AUTH_CACHE: tuple[float, str, int] | None = None
+_CRED_CACHE: tuple[float, list[bytes]] | None = None
+_ACTIVE_CREDENTIAL: bytes | None = None
 
 
-def authority(force=False):
-    global AUTH, _AUTH_AT
-    if not force and AUTH and time.time() - _AUTH_AT < 600:
-        return AUTH
-    fixed = os.environ.get("DSH_AUTHORITY")
-    if fixed:
-        AUTH = fixed
-        _AUTH_AT = time.time()
-        return AUTH
-    cands = _candidate_authorities()
-    found = None
-    if AUTH and AUTH in cands and _probe_authority(AUTH):
-        found = AUTH
-    else:
-        for cand in cands:
-            if cand == AUTH:
-                continue
-            if _probe_authority(cand):
-                found = cand
-                break
-    if found:
-        AUTH = found
-        _AUTH_AT = time.time()
-    return AUTH
-CRED = os.path.join(os.path.expanduser("~"), ".dsh", ".credentials.yaml")
+def _run(args: list[str], timeout: float = 5) -> str:
+    result = subprocess.run(
+        args,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=timeout,
+        creationflags=CREATE_NO_WINDOW if os.name == "nt" else 0,
+    )
+    return result.stdout
 
 
-def _b64(b):
-    return base64.urlsafe_b64encode(b).decode().rstrip("=")
-
-
-def _secret():
-    raw = open(CRED, "r", encoding="utf-8").read()
-    m = re.search(r"client-connection/browser-session:[\s\S]{0,400}?secret:\s*(\S+)", raw)
-    if not m:
-        raise RuntimeError("找不到 browser-session secret")
-    s = m.group(1).strip()
-    return base64.urlsafe_b64decode(s + "=" * (-len(s) % 4))
-
-
-def cookie():
-    return _cookie_for(authority())
-
-
-def rpc(endpoint, args=None, timeout=20, with_request=True):
-    method = endpoint
-    env = {"type": "client-request", "rpcId": uuid.uuid4().hex,
-           "method": method, "payload": {"args": dict(args or {}, **({"_request": {}} if with_request else {}))}}
-    last_exc = None
-    for attempt in (0, 1):
+def dsh_pids() -> list[int]:
+    if os.name != "nt":
+        return []
+    pids: set[int] = set()
+    for name in PROCESS_NAMES:
         try:
-            req = urllib.request.Request("http://" + authority() + "/api/" + endpoint, method="POST")
-            req.add_header("Cookie", cookie())
-            req.add_header("Content-Type", "application/json")
-            req.data = json.dumps(env).encode()
-            with urllib.request.urlopen(req, timeout=timeout) as r:
-                data = json.loads(r.read().decode("utf-8"))
-            result = data.get("result") or {}
-            if not result.get("ok"):
-                raise RuntimeError((result.get("error") or {}).get("message", "rpc failed"))
-            return result.get("value")
-        except Exception as exc:
-            last_exc = exc
-            if attempt == 0:
-                try:
-                    authority(force=True)
-                except Exception:
-                    pass
-    raise last_exc
+            output = _run(["tasklist", "/FI", f"IMAGENAME eq {name}", "/FO", "CSV", "/NH"])
+            for row in csv.reader(io.StringIO(output)):
+                if len(row) > 1 and row[0].casefold() == name.casefold():
+                    pids.add(int(row[1]))
+        except (OSError, ValueError, subprocess.SubprocessError):
+            continue
+    return sorted(pids)
 
 
-# ---------- 业务封装 ----------
-
-_WORKSPACE_FILE = os.path.join(os.path.expanduser("~"), ".dsh", "storages", "workspace.json")
-_ws_lock = threading.Lock()
-_ws_cache = {"key": None, "pinned": set(), "archived": set(), "workspaces": {}, "default_ws": None}
-
-
-def workspace_flags():
-    """置顶/归档会话 id（DSH 把它们存在 workspace.json 的 global 里，不随 session/list 下发）。"""
-    with _ws_lock:
-        try:
-            st = os.stat(_WORKSPACE_FILE)
-            key = (st.st_mtime_ns, st.st_size)
-        except Exception:
-            return set(), set()
-        if _ws_cache["key"] == key:
-            return _ws_cache["pinned"], _ws_cache["archived"]
-        workspaces = {}
-        default_ws = None
-        try:
-            data = json.load(open(_WORKSPACE_FILE, "r", encoding="utf-8"))
-            g = data.get("global") or {}
-            pinned = set(g.get("pinnedSessionIds") or [])
-            archived = set(g.get("archivedSessionIds") or [])
-            default_ws = g.get("defaultWorkspaceId")
-            tables = data.get("tables") or {}
-            for wid, w in (tables.get("workspaces") or {}).items():
-                if isinstance(w, dict):
-                    workspaces[wid] = {"path": w.get("path") or "",
-                                       "title": w.get("title") or "",
-                                       "sessionIds": list(w.get("sessionIds") or [])}
-        except Exception:
-            pinned, archived = set(), set()
-        _ws_cache.update({"key": key, "pinned": pinned, "archived": archived,
-                          "workspaces": workspaces, "default_ws": default_ws})
-        return pinned, archived
-
-
-def _norm_ws_path(p):
-    if not p:
-        return ""
+def _credential_candidates() -> list[bytes]:
+    global _CRED_CACHE
+    if _CRED_CACHE and time.monotonic() - _CRED_CACHE[0] < 60:
+        return _CRED_CACHE[1]
     try:
-        p = os.path.realpath(p)
-    except Exception:
-        p = os.path.abspath(p)
-    return os.path.normcase(os.path.normpath(p))
-
-
-def workspace_id_for_path(cwd):
-    """把会话目录匹配到 DSH 的 Workspace 实体（精确或最长前缀），让手机建会话也归到工作区。"""
-    if not cwd:
-        return None
-    workspace_flags()
-    ws = _ws_cache.get("workspaces") or {}
-    target = _norm_ws_path(cwd)
-    best = None
-    for wid, w in ws.items():
-        wp = _norm_ws_path(w.get("path"))
-        if not wp:
-            continue
-        if target == wp:
-            return wid
-        prefix = wp if wp.endswith(os.sep) else wp + os.sep
-        if target.startswith(prefix):
-            if best is None or len(wp) > best[1]:
-                best = (wid, len(wp))
-    return best[0] if best else None
-
-
-def default_workspace_id():
-    """没传 cwd 时，按 DSH 默认工作区或最近活跃会话所属工作区归属。"""
-    workspace_flags()
-    ws = _ws_cache.get("workspaces") or {}
-    if not ws:
-        return None
-    d = _ws_cache.get("default_ws")
-    if d in ws:
-        return d
-    _, archived = workspace_flags()
-    try:
-        items = (rpc("session/list") or {}).get("items") or []
-    except Exception:
-        return None
-    items = [it for it in items if it.get("sessionId") not in archived]
-    items.sort(key=lambda it: -(it.get("updatedAt") or 0))
-    for it in items:
-        sid = it.get("sessionId")
-        for wid, w in ws.items():
-            if sid in (w.get("sessionIds") or []):
-                return wid
-    return None
-
-
-def sessions(limit=60, include_blank=False, archived="all"):
-    items = (rpc("session/list") or {}).get("items") or []
-    pinned, archived_set = workspace_flags()
-    out = []
-    for it in items:
-        proj = ((it.get("projections") or {}).get("values") or {})
-        if not include_blank and (it.get("blank") or not proj.get("sessionListMetadata", {}).get("lastPromptAt")):
-            continue
-        model = ((proj.get("modelSelection") or {}).get("lastUsed") or {})
-        sid = it.get("sessionId")
-        out.append({
-            "id": sid,
-            "title": proj.get("title") or "",
-            "cwd": it.get("cwd") or proj.get("workingDirectory") or "",
-            "running": bool(it.get("running")),
-            "updatedAt": it.get("updatedAt") or 0,
-            "model": model.get("model") or "",
-            "permission": (proj.get("permissions") or {}).get("currentValue") or "",
-            "pinned": sid in pinned,
-            "archived": sid in archived_set,
-        })
-    mode = str(archived or "all").strip().lower()
-    if mode == "exclude":
-        out = [x for x in out if not x["archived"]]
-    elif mode == "only":
-        out = [x for x in out if x["archived"]]
-    out.sort(key=lambda x: -(x["updatedAt"] or 0))
-    return out[:limit]
-
-
-def _addr(sid):
-    return {"kind": "session", "sessionId": sid}
-
-
-def events(sid, max_messages=60, before_seq=None, through_seq=None):
-    req = {"address": _addr(sid), "maxMessages": int(max_messages)}
-    if before_seq is not None:
-        req["beforeSeq"] = int(before_seq)
-    if through_seq is not None:
-        req["throughSeq"] = int(through_seq)
-    return rpc("session/events", {"request": req}, with_request=False, timeout=40)
-
-
-def _text_of(content):
-    parts = []
-    for c in content or []:
-        if c.get("type") == "text":
-            parts.append(c.get("text") or "")
-        elif c.get("type") == "image":
-            parts.append("[图片]")
-        elif c.get("type") == "file":
-            parts.append("[文件]")
-    return "".join(parts).strip()
-
-
-def _text_only(content):
-    return "".join(c.get("text") or "" for c in content or [] if c.get("type") == "text").strip()
-
-
-def _format_tool_args(raw):
-    """把工具参数字符串 JSON 展开成 key: value 多行，避免手机端看到一整串转义 JSON。"""
-    obj = raw
-    if isinstance(obj, str):
-        try:
-            obj = json.loads(obj)
-        except Exception:
-            return raw.replace("\\n", "\n")[:1200]
-    if isinstance(obj, dict):
-        lines = []
-        for k, v in obj.items():
-            if isinstance(v, str):
-                sv = v
-            else:
-                try:
-                    sv = json.dumps(v, ensure_ascii=False)
-                except Exception:
-                    sv = str(v)
-            if len(sv) > 300:
-                sv = sv[:300] + "…"
-            lines.append("%s: %s" % (k, sv))
-            if len(lines) >= 12:
-                break
-        if lines:
-            return "\n".join(lines)
-    try:
-        return json.dumps(obj, ensure_ascii=False)[:1200]
-    except Exception:
-        return str(raw)[:1200]
-
-
-def _images_of(content):
-    out = []
-    for c in content or []:
-        if c.get("type") != "image":
-            continue
-        att = c.get("attachment") or {}
-        aid = att.get("attachmentId") or ""
-        if not aid:
-            continue
-        out.append({"id": aid, "mediaType": att.get("mediaType") or "image/jpeg",
-                    "width": att.get("width"), "height": att.get("height"),
-                    "name": att.get("name") or ""})
-    return out
-
-
-def messages(sid, max_messages=60, before_seq=None):
-    """把 events 折成手机端可渲染的消息列表。图片在 messages[i].images（附件 id），由 /api/dsh/attachment 取。"""
-    page = events(sid, max_messages, before_seq)
-    msgs = []
-    for rec in page.get("records") or []:
-        ev = rec.get("event") or {}
-        t = ev.get("type")
-        d = ev.get("data") or {}
-        seq = ev.get("seq")
-        tm = ev.get("time")
-        if t == "user/message":
-            src = (d.get("source") or {})
-            if src.get("kind") not in (None, "user"):
-                continue
-            txt = _text_only(d.get("content"))
-            if txt.startswith("<system-reminder>"):
-                continue
-            msg = {"seq": seq, "role": "user", "text": txt, "time": tm}
-            imgs = _images_of(d.get("content"))
-            if imgs:
-                msg["images"] = imgs
-            msgs.append(msg)
-        elif t == "assistant/message":
-            blocks = ((d.get("message") or {}).get("content")) or []
-            txt = ""
-            tools = []
-            files = []
-            think = ""
-            for b in blocks:
-                if b.get("type") == "text":
-                    txt += b.get("text") or ""
-                elif b.get("type") == "reasoning":
-                    think += b.get("text") or ""
-                elif b.get("type") == "tool-call":
-                    name = b.get("name") or ""
-                    raw = b.get("arguments") or ""
-                    tools.append({"name": name, "args": raw[:400]})
-                    if str(name).lower() in ("write", "create", "write_file", "apply_patch"):
-                        try:
-                            a = json.loads(raw) if isinstance(raw, str) else (raw or {})
-                            for key in ("file_path", "path", "target", "target_file", "filename"):
-                                p = a.get(key)
-                                if isinstance(p, str) and p.strip():
-                                    files.append(p.strip())
-                                    break
-                        except Exception:
-                            pass
-            think_out = think.strip()
-            if len(think_out) > 4000:
-                think_out = think_out[:4000] + "\n…（思考过长已截断）"
-            msg = {"seq": seq, "role": "assistant", "text": txt.strip(), "reasoning": think_out,
-                   "tools": tools, "time": tm, "usage": d.get("usage"),
-                   "messageId": (d.get("message") or {}).get("id") or ""}
-            if files:
-                files = [p for p in dict.fromkeys(files) if (not os.path.isabs(p)) or os.path.exists(p)]
-            if files:
-                msg["files"] = files
-            imgs = _images_of(blocks)
-            if imgs:
-                msg["images"] = imgs
-            msgs.append(msg)
-        elif t == "turn/end":
-            msgs.append({"seq": seq, "role": "meta", "text": "", "time": tm,
-                         "turn": d.get("turn"), "reason": (d.get("reason") or {}).get("kind")})
-        elif t == "system/message":
-            continue
-        elif t == "session/title":
-            pass
-        elif t.endswith("/message") or t == "error":
-            continue
-    return {"sid": sid, "cursor": page.get("cursor"), "hasMore": bool(page.get("hasMore")),
-            "messages": [m for m in msgs if m["role"] != "meta" or m.get("reason") != "completed"]}
-
-
-_generated_cache = {}
-
-
-def export_conversation(sid):
-    """整段会话导出 Markdown（用户/助手正文 + 生成文件清单），走 DSH 现有 session/events。"""
-    page = events(sid, 2000) or {}
-    recs = page.get("records") or []
-    seen_seq = set(r.get("seq") for r in recs if isinstance(r, dict))
-    guard = 0
-    while page.get("hasMore") and recs and guard < 20:
-        guard += 1
-        first_seq = recs[0].get("seq")
-        if not isinstance(first_seq, int) or first_seq <= 0:
-            break
-        page = events(sid, 2000, before_seq=first_seq) or {}
-        more = page.get("records") or []
-        new = [r for r in more if r.get("seq") not in seen_seq]
-        if not new:
-            break
-        recs = new + recs
-        for r in new:
-            seen_seq.add(r.get("seq"))
-    v = {}
-    try:
-        v = (projections(sid) or {}).get("values") or {}
-    except Exception:
-        pass
-    title = str(v.get("title") or "")
-    sel = v.get("modelSelection") or {}
-    model = sel.get("lastUsed") or sel.get("next") or {}
-    model_label = ""
-    if isinstance(model, dict):
-        model_label = ("%s / %s" % (model.get("provider") or "", model.get("model") or "")).strip(" /")
-    entries = []
-    files = []
-    seen_files = set()
-    for rec in recs:
-        e = rec.get("event") or {}
-        t = e.get("type")
-        d = e.get("data") or {}
-        if t == "user/message":
-            if (d.get("source") or {}).get("kind") not in (None, "user"):
-                continue
-            text = _text_of(d.get("content"))
-            if not text or text.startswith("<system-reminder>"):
-                continue
-            entries.append(("user", text))
-        elif t == "assistant/message":
-            blocks = ((d.get("message") or {}).get("content")) or []
-            text = "".join(b.get("text") or "" for b in blocks if b.get("type") == "text").strip()
-            if text:
-                entries.append(("assistant", text))
-        elif t == "tool/call":
-            name = str(d.get("name") or "")
-            if name not in ("write", "create", "write_file", "apply_patch"):
-                continue
-            args = d.get("arguments")
-            if isinstance(args, str):
-                try:
-                    args = json.loads(args)
-                except Exception:
-                    args = {}
-            p = (args or {}).get("file_path") or (args or {}).get("path")
-            if not p:
-                continue
-            p = str(p)
-            if p not in seen_files and (not os.path.isabs(p) or os.path.exists(p)):
-                seen_files.add(p)
-                files.append(p)
-    lines = []
-    lines.append("# " + (title or "DSH 会话"))
-    lines.append("")
-    lines.append("- 会话 ID：" + sid)
-    if model_label:
-        lines.append("- 模型：" + model_label)
-    lines.append("- 消息数：" + str(len(entries)))
-    lines.append("")
-    for role, text in entries:
-        lines.append("## " + ("你" if role == "user" else "DeepSeek"))
-        lines.append("")
-        lines.append(text)
-        lines.append("")
-    if files:
-        lines.append("## 生成的文件")
-        lines.append("")
-        for p in files:
-            lines.append("- " + p)
-        lines.append("")
-    return {"sid": sid, "title": title, "markdown": "\n".join(lines), "files": files}
-
-
-def generated_files(sid, refresh=False):
-    """全会话扫描 write/create 工具调用产出的文件（不限于当前历史窗口）。"""
-    now = time.time()
-    cached = _generated_cache.get(sid)
-    if cached and not refresh and now - cached["t"] < 20:
-        return cached["files"]
-    try:
-        r = events(sid, 2000) or {}
-    except Exception:
-        return cached["files"] if cached else []
-    files = []
-    seen = set()
-    for rec in (r.get("records") or []):
-        e = rec.get("event") or {}
-        if e.get("type") != "tool/call":
-            continue
-        d = e.get("data") or {}
-        name = str(d.get("name") or "")
-        if name not in ("write", "create", "write_file", "apply_patch"):
-            continue
-        args = d.get("arguments")
-        if isinstance(args, str):
+        text = CREDENTIALS.read_text(encoding="utf-8")
+    except OSError as exc:
+        raise DshError("DSH credentials are unavailable") from exc
+    encoded_values = re.findall(r"secret:\s*['\"]?([^\s'\"]+)", text)
+    if not encoded_values:
+        raise DshError("DSH browser-session credential was not found")
+    candidates: list[bytes] = []
+    for encoded in encoded_values:
+        current = encoded.strip()
+        for _ in range(3):
             try:
-                args = json.loads(args)
-            except Exception:
-                args = {}
-        if not isinstance(args, dict):
-            continue
-        p = (args.get("file_path") or args.get("path") or args.get("target")
-             or args.get("target_file") or args.get("filename"))
-        if not p:
-            continue
-        p = str(p).strip()
-        if not p or p in seen:
-            continue
-        if os.path.isabs(p) and not os.path.exists(p):
-            continue
-        seen.add(p)
-        files.append(p)
-    files = files[-300:]
-    _generated_cache[sid] = {"t": now, "files": files}
-    return files
+                decoded = base64.urlsafe_b64decode(current + "=" * (-len(current) % 4))
+            except ValueError:
+                break
+            if len(decoded) == 32 and decoded not in candidates:
+                candidates.append(decoded)
+            try:
+                next_value = decoded.decode("utf-8").strip()
+            except UnicodeDecodeError:
+                break
+            if not next_value or next_value == current:
+                break
+            current = next_value
+        if len(current) == 32 and current.encode("ascii") not in candidates:
+            candidates.append(current.encode("ascii"))
+    _CRED_CACHE = (time.monotonic(), candidates)
+    return candidates
 
 
-def session_stats(sid):
-    """会话统计、缓存命中率、上下文占用，全部来自 DSH 的 session/projections。"""
-    r = projections(sid) or {}
-    v = r.get("values") or {}
-    stats = v.get("sessionStats") or {}
-    usage = v.get("tokenUsage") or {}
-    pressure = v.get("contextPressure") or {}
-    breakdown = v.get("contextBreakdown") or {}
-    sel = v.get("modelSelection") or {}
-    model = sel.get("lastUsed") or sel.get("next") or {}
-    uncached = int(usage.get("uncachedInputTokens") or 0)
-    cache_read = int(usage.get("cacheReadTokens") or 0)
-    cache_write = int(usage.get("cacheWriteTokens") or 0)
-    prompt = uncached + cache_read + cache_write
+def _credential() -> bytes:
+    if _ACTIVE_CREDENTIAL:
+        return _ACTIVE_CREDENTIAL
+    return _credential_candidates()[0]
+
+
+def _base64url(value: bytes) -> str:
+    return base64.urlsafe_b64encode(value).rstrip(b"=").decode("ascii")
+
+
+def _auth_cookie(port: int, credential: bytes | None = None) -> str:
+    import hmac
+    authority = f"127.0.0.1:{port}"
+    name = "dsh-auth-" + _base64url(hashlib.sha256(authority.encode("ascii")).digest())
+    issued = int(time.time() * 1000)
+    payload = json.dumps({"version": 1, "authority": authority, "issuedAt": issued,
+                          "expiresAt": issued + 30 * 24 * 3600 * 1000}, separators=(",", ":"))
+    body = _base64url(payload.encode("utf-8"))
+    signature = _base64url(hmac.new(credential or _credential(), body.encode("ascii"), hashlib.sha256).digest())
+    return f"{name}=v1.{body}.{signature}"
+
+
+def _candidate_ports() -> list[int]:
+    if os.name != "nt":
+        return []
+    owned = {str(pid) for pid in dsh_pids()}
+    if not owned:
+        return []
+    ports: set[int] = set()
+    try:
+        for line in _run(["netstat", "-ano", "-p", "TCP"], timeout=8).splitlines():
+            fields = line.split()
+            if len(fields) < 5 or fields[0].upper() != "TCP" or fields[3].upper() != "LISTENING":
+                continue
+            if fields[4] not in owned or not fields[1].startswith("127.0.0.1:"):
+                continue
+            try:
+                ports.add(int(fields[1].rsplit(":", 1)[1]))
+            except ValueError:
+                pass
+    except (OSError, subprocess.SubprocessError):
+        pass
+    return sorted(ports)
+
+
+def _post(port: int, method: str, args: dict[str, Any], timeout: float, credential: bytes | None = None) -> dict[str, Any]:
+    rpc_id = uuid.uuid4().hex
+    envelope = {
+        "type": "client-request",
+        "rpcId": rpc_id,
+        "method": method,
+        "payload": {"args": args},
+    }
+    req = request.Request(
+        f"http://127.0.0.1:{port}/api/{method}",
+        data=json.dumps(envelope, ensure_ascii=False).encode("utf-8"),
+        headers={
+            "Content-Type": "application/json",
+            "Cookie": _auth_cookie(port, credential),
+            "X-Request-Id": rpc_id,
+        },
+        method="POST",
+    )
+    try:
+        with request.urlopen(req, timeout=timeout) as response:
+            body = json.loads(response.read().decode("utf-8"))
+    except error.HTTPError as exc:
+        code = "not_found" if exc.code == 404 else "unauthorized" if exc.code == 401 else "dsh_busy"
+        raise DshError(f"DSH RPC HTTP {exc.code}", code) from exc
+    except (error.URLError, http.client.HTTPException, TimeoutError, socket.timeout, json.JSONDecodeError, OSError) as exc:
+        raise DshError(f"DSH RPC connection failed: {type(exc).__name__}") from exc
+    if body.get("rpcId") not in (None, rpc_id):
+        raise DshError("DSH RPC response id mismatch")
+    result = body.get("result")
+    if not isinstance(result, dict):
+        raise DshError("Invalid DSH RPC response")
+    if not result.get("ok"):
+        detail = result.get("error")
+        if isinstance(detail, dict):
+            detail = detail.get("message") or detail.get("code") or str(detail)
+        raise DshError(str(detail or "DSH RPC failed"), "rpc_error")
+    return result
+
+
+def _probe_authority(port: int) -> bool:
+    global _ACTIVE_CREDENTIAL
+    for credential in _credential_candidates():
+        try:
+            try:
+                _post(port, "session/list", {"_request": {}}, 15, credential)
+            except DshError as exc:
+                if exc.code != "rpc_error":
+                    raise
+                _post(port, "session/list", {"limit": 1}, 15, credential)
+            _ACTIVE_CREDENTIAL = credential
+            return True
+        except DshError:
+            continue
+    return False
+
+
+def discover_authority(force: bool = False) -> tuple[str, int]:
+    global _AUTH_CACHE
+    with _AUTH_LOCK:
+        if not force and _AUTH_CACHE and time.monotonic() - _AUTH_CACHE[0] < 600:
+            return _AUTH_CACHE[1], _AUTH_CACHE[2]
+        ports = _candidate_ports()
+        if not ports:
+            raise DshError("No listening DSH RPC port found")
+        with ThreadPoolExecutor(max_workers=min(4, len(ports))) as pool:
+            results = list(pool.map(_probe_authority, ports))
+        for port, valid in zip(ports, results):
+            if valid:
+                _AUTH_CACHE = (time.monotonic(), "127.0.0.1", port)
+                return "127.0.0.1", port
+        raise DshError("No DSH RPC authority responded")
+
+
+def rpc(method: str, args: dict[str, Any] | None = None, timeout: float | None = None) -> Any:
+    args = args or {}
+    timeout = timeout or (40 if method == "session/events" else 20)
+    idempotent = method not in {"session/prompt", "session/create"}
+    last_error: DshError | None = None
+    for attempt in range(2 if idempotent else 1):
+        _BREAKER.before(method)
+        try:
+            host, port = discover_authority(force=attempt > 0)
+            with _RPC_SEMAPHORE:
+                result = _post(port, method, args, timeout)
+            _BREAKER.success(method)
+            return result.get("value")
+        except DshError as exc:
+            last_error = exc
+            _BREAKER.failure(method)
+    raise last_error or DshError("DSH RPC failed")
+
+
+def _compat(method: str, modern: dict[str, Any], legacy: dict[str, Any] | None = None) -> Any:
+    try:
+        return rpc(method, modern)
+    except DshError as exc:
+        descriptor_error = exc.code == "not_found" or "args fields do not match" in str(exc) or "missing" in str(exc) and "unexpected" in str(exc)
+        if legacy is None or not descriptor_error:
+            raise
+        return rpc(method, legacy)
+
+
+def _projection_values(value: Any) -> dict[str, Any]:
+    if not isinstance(value, dict):
+        return {}
+    projections = value.get("projections")
+    if isinstance(projections, dict) and isinstance(projections.get("values"), dict):
+        return projections["values"]
+    if isinstance(value.get("values"), dict):
+        return value["values"]
+    return {}
+
+
+def _value(value: Any, *keys: str, default: Any = None) -> Any:
+    if not isinstance(value, dict):
+        return default
+    for key in keys:
+        if key in value:
+            return value[key]
+    return default
+
+
+def _rows(value: Any, *keys: str) -> list[dict[str, Any]]:
+    if isinstance(value, list):
+        return [item for item in value if isinstance(item, dict)]
+    if isinstance(value, dict):
+        for key in keys:
+            candidate = value.get(key)
+            if isinstance(candidate, list):
+                return [item for item in candidate if isinstance(item, dict)]
+            if isinstance(candidate, dict):
+                return [
+                    dict(item, id=item.get("id", key_name)) if isinstance(item, dict) else {"id": key_name, "name": item}
+                    for key_name, item in candidate.items()
+                ]
+    return []
+
+
+def sessions(limit: int = 60) -> list[dict[str, Any]]:
+    value = _compat("session/list", {"_request": {}}, {"limit": max(1, min(int(limit), 200))})
+    result = []
+    for item in _rows(value, "sessions", "items", "projects"):
+        sid = str(_value(item, "id", "sessionId", "session_id", default=""))
+        if not sid:
+            continue
+        projections = _projection_values(item)
+        selection = projections.get("modelSelection") if isinstance(projections.get("modelSelection"), dict) else {}
+        current_model = selection.get("next") or selection.get("lastUsed") or {}
+        permissions = projections.get("permissions") if isinstance(projections.get("permissions"), dict) else {}
+        result.append({
+            "id": sid,
+            "title": str(_value(item, "title", "name", default=projections.get("title", "Untitled"))),
+            "cwd": str(_value(item, "cwd", "workingDirectory", "workspace", default=projections.get("workingDirectory", ""))),
+            "running": bool(_value(item, "running", "active", default=False)),
+            "updatedAt": _value(item, "updatedAt", "updated_at", "timestamp", default=0),
+            "model": str(_value(item, "model", "modelId", default=current_model.get("model", "") if isinstance(current_model, dict) else "")),
+            "permission": str(_value(item, "permission", "permissionPreset", default=permissions.get("currentValue", ""))),
+            "pinned": bool(_value(item, "pinned", "isPinned", default=projections.get("pinned", False))),
+            "archived": bool(_value(item, "archived", "isArchived", default=projections.get("archived", False))),
+        })
+    return result[:max(1, min(int(limit), 200))]
+
+
+def create(cwd: str = "", agent_preset: str = "") -> dict[str, Any]:
+    args: dict[str, Any] = {}
+    if cwd:
+        args["cwd"] = cwd
+    if agent_preset:
+        args["agentPreset"] = agent_preset
+    value = _compat("session/create", {"request": args}, args)
+    if isinstance(value, str):
+        return {"id": value, "title": "New session", "cwd": cwd}
+    if not isinstance(value, dict):
+        raise DshError("DSH did not return a session")
+    session = dict(value)
+    if "id" not in session:
+        session["id"] = _value(value, "sessionId", "session_id", default="")
+    if not session["id"]:
+        nested = value.get("session")
+        if isinstance(nested, dict):
+            session = nested
+    if not session.get("id"):
+        raise DshError("DSH did not return a session id")
+    return session
+
+
+def _message(item: dict[str, Any], index: int) -> dict[str, Any]:
+    event = item.get("event") if isinstance(item.get("event"), dict) else None
+    if event is not None:
+        data = event.get("data") if isinstance(event.get("data"), dict) else {}
+        nested = data.get("message") if isinstance(data.get("message"), dict) else data
+        item = dict(nested)
+        item.setdefault("seq", event.get("seq", index))
+        item.setdefault("createdAt", event.get("time", 0))
+        item.setdefault("role", "user" if str(event.get("type", "")).startswith("user/") else "assistant")
+        item.setdefault("id", data.get("id", ""))
+    content = _value(item, "text", "content", "message", default="")
+    reasoning = str(_value(item, "reasoning", "thinking", "reasoningContent", default="") or "")
+    tools = list(_value(item, "tools", "toolCalls", default=[]) or [])
+    images = list(_value(item, "images", "attachments", default=[]) or [])
+    files = list(item.get("files") or [])
+    if isinstance(content, list):
+        parts = []
+        reasoning_parts = []
+        for part in content:
+            if isinstance(part, str):
+                parts.append(part)
+            elif isinstance(part, dict):
+                kind = part.get("type")
+                if kind in (None, "text", "input_text", "output_text"):
+                    parts.append(str(part.get("text", "")))
+                elif kind in {"reasoning", "thinking"}:
+                    reasoning_parts.append(str(part.get("text", "")))
+                elif kind in {"tool-call", "tool_use"}:
+                    tools.append(part)
+                elif kind == "image":
+                    images.append(part)
+                elif kind == "file":
+                    files.append(part)
+        content = "".join(parts)
+        if reasoning_parts:
+            reasoning = "\n".join(reasoning_parts)
     return {
-        "sid": sid,
-        "asOfSeq": r.get("asOfSeq"),
-        "sessionStats": stats,
-        "tokenUsage": usage,
-        "contextPressure": pressure,
-        "contextBreakdown": breakdown,
-        "model": model,
-        "cacheHitRate": (cache_read / prompt) if prompt > 0 else None,
-        "promptTokens": prompt,
+        "role": str(_value(item, "role", "type", default="assistant")).replace("human", "user"),
+        "seq": _value(item, "seq", "sequence", "index", default=index),
+        "messageId": str(_value(item, "messageId", "id", default="")),
+        "requestId": str(_value(item.get("source", {}) if isinstance(item.get("source"), dict) else {}, "rpcId", "requestId", default=_value(item, "requestId", default=""))),
+        "text": str(content or ""),
+        "reasoning": reasoning,
+        "images": images,
+        "files": files,
+        "tools": tools,
+        "createdAt": _value(item, "createdAt", "timestamp", default=0),
     }
 
 
-def pending_messages(sid, existing=None):
-    """把 session/state 里的排队/插话消息折成手机端可显示的 pending 用户消息。"""
-    try:
-        st = state(sid) or {}
-    except Exception:
-        return []
-    queue = st.get("queue") or []
-    if not isinstance(queue, list):
-        return []
-    existing_texts = set()
-    for m in (existing or []):
-        if m.get("role") == "user":
-            existing_texts.add((m.get("text") or "").strip())
-    out = []
-    for i, item in enumerate(queue):
-        if not isinstance(item, dict):
-            continue
-        placement = str(item.get("placement") or "queued")
-        content = item.get("content") or []
-        text = _text_only(content)
-        if text.startswith("<system-reminder>"):
-            continue
-        if not text:
-            if any(isinstance(c, dict) and c.get("type") == "image" for c in content):
-                text = "[图片]"
-            elif any(isinstance(c, dict) and c.get("type") == "file" for c in content):
-                text = "[文件]"
-        if not text or text.strip() in existing_texts:
-            continue
-        out.append({"seq": 900000 + i, "role": "user", "text": text, "pending": True,
-                    "placement": placement, "time": int(time.time() * 1000)})
-    return out
-
-
-def trajectory(sid, limit=160):
-    """把 session/events 折成按轮次的轨迹：用户/助手/工具调用、耗时、token。"""
-    page = events(sid, max_messages=limit)
-    records = page.get("records") or []
-    turns = []
-    by_turn = {}
-    calls = {}
-    last_turn = None
-    last_step = None
-
-    def get_turn(no, tm):
-        nonlocal last_turn
-        if no is None:
-            no = last_turn if last_turn is not None else 0
-        t = by_turn.get(no)
-        if t is None:
-            t = {"turn": no, "start": tm or 0, "end": 0, "items": [], "reason": "",
-                 "usage": {"inputTokens": 0, "outputTokens": 0, "cacheReadTokens": 0,
-                           "cacheWriteTokens": 0, "totalTokens": 0}}
-            by_turn[no] = t
-            turns.append(t)
-        if last_turn is None or (isinstance(no, int) and isinstance(last_turn, int) and no >= last_turn):
-            last_turn = no
-        return t
-
-    for rec in records:
-        ev = rec.get("event") or {}
-        t = ev.get("type")
-        d = ev.get("data") or {}
-        tm = ev.get("time") or 0
-        if t == "turn/start":
-            no = d.get("turn")
-            tr = get_turn(no, tm)
-            if tm and (not tr["start"] or tm < tr["start"]):
-                tr["start"] = tm
-            last_step = None
-        elif t == "turn/end":
-            tr = get_turn(d.get("turn"), tm)
-            tr["end"] = tm
-            tr["reason"] = (d.get("reason") or {}).get("kind") or ""
-        elif t == "step/start":
-            last_step = (d.get("turn"), d.get("step"))
-        elif t == "user/message":
-            src = d.get("source") or {}
-            if src.get("kind") not in (None, "user"):
-                continue
-            txt = _text_only(d.get("content"))
-            if not txt or txt.startswith("<system-reminder>"):
-                continue
-            tr = get_turn(last_step[0] if last_step else last_turn, tm)
-            tr["items"].append({"kind": "user", "time": tm, "text": txt[:1200]})
-        elif t == "assistant/message":
-            tr = get_turn(d.get("turn"), tm)
-            blocks = ((d.get("message") or {}).get("content")) or []
-            txt = ""
-            think = ""
-            for b in blocks:
-                if b.get("type") == "text":
-                    txt += b.get("text") or ""
-                elif b.get("type") == "reasoning":
-                    think += b.get("text") or ""
-            usage = d.get("usage") or {}
-            for k in ("inputTokens", "outputTokens", "cacheReadTokens", "cacheWriteTokens", "totalTokens"):
-                try:
-                    tr["usage"][k] += int(usage.get(k) or 0)
-                except Exception:
-                    pass
-            src = ((d.get("message") or {}).get("source")) or {}
-            tr["items"].append({"kind": "assistant", "time": tm, "step": d.get("step"),
-                                "text": txt.strip()[:1500], "reasoning": think.strip()[:500],
-                                "provider": src.get("provider") or "", "model": src.get("model") or "",
-                                "usage": usage})
-        elif t == "tool/call":
-            tr = get_turn(d.get("turn"), tm)
-            item = {"kind": "tool", "time": tm, "step": d.get("step"), "name": d.get("name") or "",
-                    "args": _format_tool_args(d.get("arguments")), "result": "", "isError": False,
-                    "durationMs": 0, "callId": d.get("callId") or ""}
-            tr["items"].append(item)
-            calls[item["callId"]] = item
-        elif t == "tool/result":
-            msg = d.get("message") or {}
-            cid = msg.get("toolCallId") or ((msg.get("source") or {}).get("callId")) or ""
-            item = calls.get(cid)
-            if item is not None:
-                txt = ""
-                for b in msg.get("content") or []:
-                    if b.get("type") == "text":
-                        txt += b.get("text") or ""
-                item["result"] = txt.strip()[:800]
-                item["isError"] = bool(msg.get("isError"))
-                if tm and item.get("time"):
-                    item["durationMs"] = max(0, int(tm - item["time"]))
-    for tr in turns:
-        last_t = tr["items"][-1]["time"] if tr["items"] else tr["start"]
-        tr["durationMs"] = max(0, int((tr["end"] or last_t) - tr["start"]))
-    return {"sid": sid, "cursor": page.get("cursor"), "hasMore": bool(page.get("hasMore")), "turns": turns}
-
-
-def agent_presets():
-    """agentPresets/list：可选的会话 preset（standard/ptc/minimal/cordis…）。"""
-    return rpc("agentPresets/list", with_request=False)
-
-
-def select_preset(sid, preset):
-    """agentPresets/select：会话首轮之前切换 preset。"""
-    return rpc("agentPresets/select", {"agentId": sid, "agentPreset": preset}, with_request=False)
-
-
-def upload_file(sid, name, data_b64):
-    """fileUploads/upload -> {receiptId, file}；receiptId 喂给 prompt 的 file 内容块。"""
-    return rpc("fileUploads/upload", {"agentId": sid, "request": {"data": data_b64, "name": name}},
-               with_request=False, timeout=60)
-
-
-def prompt(sid, text, mode="queue", request_id=None, images=None, files=None):
-    """发一条消息。images: [{"mediaType":"image/png|jpeg|webp|gif","data":<base64>,"name"?}]
-
-    content 支持 text / image（base64）/ file(receiptId)。空 text + 有图也合法。
-    """
-    content = []
-    if text:
-        content.append({"type": "text", "text": text})
-    for img in (images or []):
-        item = {"type": "image", "mediaType": img.get("mediaType") or "image/jpeg",
-                "data": img.get("data")}
-        if img.get("name"):
-            item["name"] = img["name"]
-        content.append(item)
-    for f in (files or []):
-        content.append({"type": "file", "receiptId": f["receiptId"]})
-    req = {"requestId": request_id or uuid.uuid4().hex, "sessionId": sid,
-           "mode": mode if mode in ("queue", "steer") else "queue",
-           "content": content}
-    return rpc("session/prompt", {"request": req}, with_request=False, timeout=30)
-
-
-def cancel(sid):
-    return rpc("session/cancel", {"request": {"sessionId": sid}}, with_request=False)
-
-
-def create(cwd=None, agent_preset=None, attach_workspace=False):
-    req = {}
-    if attach_workspace:
-        wid = workspace_id_for_path(cwd) if cwd else default_workspace_id()
-        if wid:
-            req["workspaceId"] = wid
-        elif cwd:
-            req["cwd"] = cwd
-    elif cwd:
-        req["cwd"] = cwd
-    if agent_preset:
-        req["agentPreset"] = agent_preset
-    return rpc("session/create", {"request": req}, with_request=False)
-
-
-def state(sid):
-    return rpc("session/state", {"request": {"sessionId": sid}}, with_request=False)
-
-
-if __name__ == "__main__":
-    ss = sessions()
-    print("sessions:", len(ss))
-    for s in ss[:8]:
-        print(" -", (s["title"] or "(无标题)")[:26], "|", s["id"][:22], "| running=", s["running"])
-    if ss:
-        m = messages(ss[0]["id"], 10)
-        print("last session messages:", len(m["messages"]), "cursor", m["cursor"])
-        for x in m["messages"][-4:]:
-            print("   ", x["role"], (x["text"] or "")[:60].replace("\n", " "))
-
-def model_catalog():
-    """模型目录：DSH NEXT 用 models/catalog，旧版用 session/modelCatalog。"""
-    try:
-        return rpc("models/catalog", with_request=False)
-    except Exception:
-        return rpc("session/modelCatalog", with_request=False)
-
-
-def select_model(sid, provider, model, effort=None):
-    req = {"sessionId": sid, "provider": provider, "model": model}
-    if effort:
-        req["reasoningEffort"] = effort
-    return rpc("session/selectModel", {"request": req}, with_request=False)
-
-
-def permission_catalog():
-    """permissionPresets/catalog：可选的权限预设。参数无。"""
-    return rpc("permissionPresets/catalog", with_request=False)
-
-
-def set_permission(sid, preset):
-    """权限只能通过 /permission 指令改（commands/execute），不能当普通消息发。"""
-    return rpc("commands/execute", {"agentId": sid, "line": "/permission " + preset,
-                                    "submittedAttachments": []}, with_request=False)
-
-
-def projections(sid):
-    return rpc("session/projections", {"request": {"sessionId": sid}}, with_request=False)
-
-
-def context(sid=None):
-    """当前会话（或默认）的模型 + 权限快照，一次给手机端。"""
-    out = {"model": {}, "permission": {}}
-    try:
-        out["model"]["catalog"] = model_catalog()
-    except Exception as e:
-        out["model"]["error"] = str(e)
-    try:
-        out["permission"]["catalog"] = permission_catalog()
-    except Exception as e:
-        out["permission"]["error"] = str(e)
-    cur_model = ((out["model"].get("catalog") or {}).get("default")) or None
-    cur_perm = ((out["permission"].get("catalog") or {}).get("defaultPreset")) or None
-    if sid:
+def messages(sid: str, limit: int = 60, before: str | int | None = None) -> tuple[list[dict[str, Any]], bool]:
+    limit = max(1, min(int(limit), 200))
+    modern: dict[str, Any] = {"address": {"kind": "session", "sessionId": sid}, "maxMessages": limit}
+    legacy: dict[str, Any] = {"sessionId": sid, "sid": sid, "limit": limit}
+    if before not in (None, ""):
+        modern["beforeSeq"] = int(before)
+        legacy["before"] = before
+    value = _compat("session/events", {"request": modern}, legacy)
+    rows = _rows(value, "messages", "events", "items", "records")
+    normalized = [_message(item, index + 1) for index, item in enumerate(rows)]
+    normalized = [item for item in normalized if item["role"] in {"user", "assistant", "system", "tool"}]
+    def sort_key(item: dict[str, Any]) -> tuple[float, float]:
         try:
-            v = (projections(sid) or {}).get("values") or {}
-            sel = v.get("modelSelection") or {}
-            cur_model = sel.get("next") or sel.get("lastUsed") or cur_model
-            perm = (v.get("permissions") or {}).get("currentValue")
-            if perm:
-                cur_perm = perm
-        except Exception as e:
-            out["sessionError"] = str(e)
-    out["model"]["current"] = cur_model or {}
-    out["permission"]["current"] = cur_perm or ""
-    out["agentPreset"] = ""
-    if sid:
+            sequence = float(item["seq"])
+        except (TypeError, ValueError):
+            sequence = 0
         try:
-            v = (projections(sid) or {}).get("values") or {}
-            out["agentPreset"] = v.get("agentPreset") or ""
-        except Exception:
-            pass
-    return out
+            created = float(item["createdAt"] or 0)
+        except (TypeError, ValueError):
+            created = 0
+        return sequence, created
+    normalized.sort(key=sort_key)
+    has_more = bool(isinstance(value, dict) and _value(value, "hasMore", "has_more", default=len(rows) >= limit))
+    return normalized[-limit:], has_more
 
 
-def search(query):
-    """session/search。注意：本机部署把 session-query 索引配成 openAt="never"，
-    调它会报 `session search is disabled`，所以上层请用 search_sessions()。"""
-    return rpc("session/search", {"request": {"query": query}}, with_request=False)
+def prompt(sid: str, text: str, request_id: str = "", mode: str = "", images: list[Any] | None = None,
+           files: list[Any] | None = None, provider: str = "", model: str = "", reasoning_effort: str = "") -> Any:
+    args: dict[str, Any] = {"sessionId": sid, "sid": sid, "text": text, "prompt": text}
+    if request_id:
+        args["requestId"] = request_id
+        args["request_id"] = request_id
+    if mode in {"queue", "steer"}:
+        args["mode"] = mode
+    if images:
+        args["images"] = images
+    if files:
+        args["files"] = files
+    if provider:
+        args["provider"] = provider
+    if model:
+        args["model"] = model
+    if reasoning_effort:
+        args["reasoningEffort"] = reasoning_effort
+    content: list[dict[str, Any]] = [{"type": "text", "text": text}] if text else []
+    for image in images or []:
+        if isinstance(image, dict):
+            content.append(image)
+        else:
+            content.append({"type": "image", "mediaType": "image/jpeg", "data": image})
+    for receipt in files or []:
+        if isinstance(receipt, dict) and receipt.get("receiptId"):
+            content.append({"type": "file", "receiptId": receipt["receiptId"]})
+    modern = {"sessionId": sid, "requestId": request_id or uuid.uuid4().hex, "mode": mode or "queue", "content": content}
+    return _compat("session/prompt", {"request": modern}, args)
 
 
-def search_sessions(query, limit=40, scan=0):
-    """本地搜索：先按标题/工作目录匹配（session/list）。
+def rename(sid: str, title: str) -> Any:
+    args = {"sessionId": sid, "title": title}
+    return _compat("session/rename", {"request": args}, dict(args, sid=sid))
 
-    scan>0 时再扫最近 N 个会话的消息正文（慢，默认不扫）。
-    """
-    q = (query or "").strip().lower()
-    if not q:
-        return []
-    out = []
-    items = sessions(200)
-    for s in items:
-        title = (s.get("title") or "").lower()
-        cwd = (s.get("cwd") or "").lower()
-        if q in title or q in cwd:
-            out.append({"sid": s["id"], "snippet": s.get("title") or s.get("cwd") or "",
-                        "running": s.get("running"), "match": "title"})
-            if len(out) >= limit:
-                return out
-    if scan > 0:
-        for s in items[:scan]:
-            try:
-                page = messages(s["id"], 40)
-            except Exception:
+
+def pin(sid: str, on: bool) -> Any:
+    args = {"sessionId": sid, "pinned": on}
+    return _compat("session/pin", {"request": args}, dict(args, sid=sid, on=on))
+
+
+def archive(sid: str, on: bool) -> Any:
+    args = {"sessionId": sid, "archived": on}
+    return _compat("session/archive", {"request": args}, dict(args, sid=sid, on=on))
+
+
+def cancel(sid: str) -> Any:
+    args = {"sessionId": sid}
+    return _compat("session/cancel", {"request": args}, dict(args, sid=sid))
+
+
+def select_model(sid: str, provider: str, model: str, reasoning_effort: str = "") -> Any:
+    args = {"sessionId": sid, "provider": provider, "model": model}
+    if reasoning_effort:
+        args["reasoningEffort"] = reasoning_effort
+    return _compat("session/selectModel", {"request": args}, dict(args, sid=sid))
+
+
+def projections(sid: str = "") -> Any:
+    args = {"sessionId": sid}
+    return _compat("session/projections", {"request": args}, dict(args, sid=sid)) if sid else rpc("session/projections", {})
+
+
+def model_catalog() -> Any:
+    try:
+        return rpc("models/catalog")
+    except DshError:
+        return rpc("session/modelCatalog")
+
+
+def permission_catalog() -> Any:
+    return rpc("permissionPresets/catalog")
+
+
+def select_permission(sid: str, preset: str) -> Any:
+    return rpc("commands/execute", {"sessionId": sid, "sid": sid, "command": f"/permission {preset}"})
+
+
+def agent_presets() -> Any:
+    try:
+        value = rpc("agentPresets/list", {})
+    except DshError as exc:
+        if exc.code != "not_found":
+            raise
+        value = rpc("agent/presets", {})
+    if isinstance(value, dict) and "presets" in value:
+        return value["presets"]
+    return value
+
+
+def select_preset(sid: str, preset: str) -> Any:
+    return _compat("agentPresets/select", {"agent": sid, "agentPreset": preset},
+                   {"sessionId": sid, "sid": sid, "preset": preset, "agentPreset": preset})
+
+
+def state(sid: str) -> dict[str, Any]:
+    args = {"sessionId": sid}
+    try:
+        value = _compat("session/state", {"request": args}, dict(args, sid=sid))
+    except DshError as exc:
+        if exc.code != "not_found":
+            raise
+        value = projections(sid)
+    if isinstance(value, dict):
+        nested = value.get("state")
+        if isinstance(nested, dict):
+            value = nested
+        return dict(value)
+    return {"running": False, "active": False}
+
+
+def session_stats(sid: str) -> Any:
+    args = {"sessionId": sid}
+    try:
+        return _compat("session/stats", {"request": args}, dict(args, sid=sid))
+    except DshError as exc:
+        if exc.code != "not_found":
+            raise
+        projected = projections(sid)
+        values = _projection_values(projected)
+        return {"tokenUsage": values.get("tokenUsage", {}), "state": state(sid)}
+
+
+def generated_files(sid: str) -> list[dict[str, Any]]:
+    value = rpc("session/generatedFiles", {"sessionId": sid, "sid": sid})
+    return _rows(value, "files", "items")
+
+
+def trajectory(sid: str, limit: int = 160) -> list[dict[str, Any]]:
+    value = rpc("session/trajectory", {"sessionId": sid, "sid": sid, "limit": limit})
+    return _rows(value, "turns", "items", "events")[-limit:]
+
+
+def search_sessions(query: str, scan: int = 0) -> list[dict[str, Any]]:
+    value = _compat("session/search", {"request": {"query": query}}, {"query": query, "q": query, "scan": scan})
+    return _rows(value, "items", "sessions", "results")
+
+
+def feedback_put(sid: str, message_id: str, rating: str, note: str = "") -> Any:
+    return rpc("session/feedback", {
+        "sessionId": sid, "sid": sid, "messageId": message_id, "rating": rating, "note": note,
+    })
+
+
+def plugin_bundles() -> Any:
+    try:
+        return rpc("pluginManager/listBundles", {})
+    except DshError as exc:
+        if exc.code != "not_found":
+            raise
+        return rpc("plugins/bundles")
+
+
+def plugin_set_bundle(name: str, on: bool) -> Any:
+    try:
+        return rpc("pluginManager/setBundleEnabled", {"name": name, "enabled": on})
+    except DshError as exc:
+        if exc.code != "not_found":
+            raise
+        return rpc("plugins/setBundle", {"name": name, "enabled": on, "on": on})
+
+
+def ws_list(sid: str, path: str) -> Any:
+    return rpc("workspace/list", {"sessionId": sid, "sid": sid, "path": path})
+
+
+def ws_read(sid: str, path: str) -> Any:
+    return rpc("workspace/read", {"sessionId": sid, "sid": sid, "path": path, "maxBytes": 200000})
+
+
+def upload_file(sid: str, name: str, data: bytes) -> Any:
+    return rpc("workspace/upload", {
+        "sessionId": sid,
+        "sid": sid,
+        "name": name,
+        "data": base64.b64encode(data).decode("ascii"),
+    })
+
+
+def last_user_text(sid: str) -> str:
+    rows, _ = messages(sid, 200)
+    for row in reversed(rows):
+        if row.get("role") == "user" and row.get("text"):
+            return str(row["text"])
+    raise DshError("No user message to retry", "no_user_message")
+
+
+def export_conversation(sid: str) -> str:
+    rows, _ = messages(sid, 200)
+    lines = []
+    for row in rows:
+        role = str(row.get("role", "assistant")).upper()
+        if row.get("reasoning"):
+            lines.extend([f"[{role} THINKING]", str(row["reasoning"]), ""])
+        lines.extend([f"[{role}]", str(row.get("text", "")), ""])
+    return "\n".join(lines)
+
+
+def attachment_path(attachment_id: str) -> Path:
+    match = re.fullmatch(r"sha256:([0-9a-fA-F]{64})", attachment_id)
+    if not match:
+        raise DshError("Invalid attachment id", "invalid_attachment")
+    digest = match.group(1).lower()
+    path = DSH_HOME / "attachments" / "v1" / "objects" / digest[:2] / digest
+    if not path.is_file():
+        raise DshError("Attachment not found", "not_found")
+    return path
+
+
+def _meme_roots() -> list[Path]:
+    configured = os.environ.get("DSH_MEME_DIR", "")
+    roots = [Path(item) for item in configured.split(os.pathsep) if item]
+    roots.extend([DSH_HOME / "memes", DSH_HOME / "meme", DSH_HOME / "stickers"])
+    return [root for root in roots if root.is_dir()]
+
+
+def meme_list(query: str = "", limit: int = 50, offset: int = 0) -> list[dict[str, Any]]:
+    items = []
+    for root in _meme_roots():
+        for path in root.rglob("*"):
+            if path.suffix.lower() not in {".png", ".jpg", ".jpeg", ".gif", ".webp"}:
                 continue
-            for m in reversed(page.get("messages") or []):
-                text = (m.get("text") or "")
-                if q in text.lower():
-                    out.append({"sid": s["id"],
-                                "snippet": (s.get("title") or "") + " · " + text.strip()[:120],
-                                "running": s.get("running"), "match": "message"})
-                    break
-            if len(out) >= limit:
-                break
-    return out
+            desc = path.stem.replace("_", " ").replace("-", " ")
+            if query and query.casefold() not in desc.casefold() and query.casefold() not in str(path).casefold():
+                continue
+            stat = path.stat()
+            items.append({"desc": desc, "path": str(path), "size": stat.st_size, "mtime": stat.st_mtime})
+    items.sort(key=lambda item: item["desc"])
+    return items[max(0, offset):max(0, offset) + max(1, min(limit, 200))]
 
 
-def last_user_text(sid):
-    """该会话最后一条用户消息的文本（重试用）。"""
-    page = messages(sid, 12)
-    for m in reversed(page.get("messages") or []):
-        if m.get("role") == "user" and (m.get("text") or "").strip():
-            return m["text"]
-    return None
+def match_meme(desc: str = "", path: str = "") -> Path:
+    if path:
+        candidate = Path(path).resolve()
+        if any(candidate.is_relative_to(root.resolve()) for root in _meme_roots()) and candidate.is_file():
+            return candidate
+        raise DshError("Meme not found", "not_found")
+    needle = desc.casefold().strip()
+    for item in meme_list():
+        if needle and (needle == item["desc"].casefold() or needle in item["desc"].casefold()):
+            return Path(item["path"])
+    raise DshError("Meme not found", "not_found")
 
 
-# ---------- 电脑文件（workspaceFiles，作用域=会话的 cwd） ----------
-
-def ws_list(sid, path="."):
-    """列目录。path 必须是会话工作区内的相对路径（或工作区内的绝对路径）。"""
-    return rpc("workspaceFiles/list", {"workspaceFileScopeId": sid, "path": path or "."}, with_request=False)
-
-
-def ws_read(sid, path, start_line=None, max_lines=None):
-    """读文本文件的一页。range 传 {} 就是第一页。"""
-    rng = {}
-    if start_line is not None:
-        rng["startLine"] = int(start_line)
-    if max_lines is not None:
-        rng["maxLines"] = int(max_lines)
-    return rpc("workspaceFiles/read", {"workspaceFileScopeId": sid, "path": path, "range": rng},
-               with_request=False, timeout=40)
-
-
-def ws_stat(sid, path):
-    return rpc("workspaceFiles/stat", {"workspaceFileScopeId": sid, "path": path}, with_request=False)
-
-
-def feedback_put(sid, message_id, rating, note=None, if_version=None):
-    """给助手消息点赞/踩。rating: positive | negative；ifVersion=null 表示新建。"""
-    req = {"sessionId": sid, "messageId": message_id, "rating": rating, "ifVersion": if_version}
-    if note:
-        req["note"] = note
-    return rpc("messageFeedback/put", {"request": req}, with_request=False)
-
-def rename(sid, title):
-    return rpc("session/rename", {"request": {"sessionId": sid, "title": title}}, with_request=False)
-
-def pin(sid, on=True):
-    ep = "workspace/pinSession" if on else "workspace/unpinSession"
-    return rpc(ep, {"request": {"sessionId": sid}}, with_request=False)
-
-
-def archive(sid, on=True):
-    ep = "workspace/archiveSession" if on else "workspace/unarchiveSession"
-    return rpc(ep, {"request": {"sessionId": sid}}, with_request=False)
-
-
-# ---------- 表情包（dsh-meme 插件：/dsh-memes-api + /dsh-memes 图片路由） ----------
-
-def http_get_json(path, timeout=30):
-    req = urllib.request.Request("http://" + authority() + path)
-    req.add_header("Cookie", cookie())
-    with urllib.request.urlopen(req, timeout=timeout) as r:
-        return json.loads(r.read().decode("utf-8"))
-
-
-def http_get_bytes(path, timeout=30):
-    req = urllib.request.Request("http://" + authority() + path)
-    req.add_header("Cookie", cookie())
-    with urllib.request.urlopen(req, timeout=timeout) as r:
-        return r.read(), (r.headers.get("Content-Type") or "application/octet-stream")
-
-
-# 匹配规则照搬 dsh-meme 前端 client.js 的 foldCaption / looseCaption / splitDescTokens /
-# buildMemeIndex / buildMemeSearch / matchDesc，保证同一段 [表情: 描述] 在手机端配到同一张图。
-def _fold_caption(s):
-    s = str(s or "").strip()
-    s = re.sub(r"[\u201c\u201d\u2018\u2019\u300c\u300d\u300e\u300f\u00ab\u00bb]", '"', s)
-    return re.sub(r"\s+", " ", s)
-
-
-def _loose_caption(s):
-    return re.sub(r"[\"'\s]", "", _fold_caption(s))
-
-
-def _split_desc_tokens(s):
-    parts = re.split(r"[\s,.!?;:、，。！？；：\u201c\u201d\u2018\u2019()（）\[\]【】《》…·～~\-]+", _fold_caption(s))
-    out = [re.sub(r"[\"']", "", t) for t in parts]
-    out = [t for t in out if len(t) >= 2]
-    out.sort(key=lambda t: -len(t))
-    return out
-
-
-_meme_lock = threading.Lock()
-_meme_cache = {"at": 0.0, "idx": None}
-MEME_INDEX_TTL = 60.0
-
-
-def _add_meme_key(mp, key, row):
-    raw = str(key or "").strip()
-    if not raw:
-        return
-    seen = []
-    for form in (raw, _fold_caption(raw), _loose_caption(raw)):
-        if form not in seen:
-            seen.append(form)
-    for form in seen:
-        if form and form not in mp:
-            mp[form] = row
-
-
-def _meme_index():
-    with _meme_lock:
-        idx = _meme_cache["idx"]
-        if idx is not None and time.time() - _meme_cache["at"] < MEME_INDEX_TTL:
-            return idx
-        data = http_get_json("/dsh-memes-api?packId=all", timeout=30)
-        rows = data.get("memes") or []
-        captions = {}
-        keywords = {}
-        search = []
-        for row in rows:
-            caption = row.get("caption") or ""
-            _add_meme_key(captions, row.get("caption"), row)
-            _add_meme_key(captions, row.get("file_name"), row)
-            _add_meme_key(captions, caption[:80], row)
-            _add_meme_key(captions, caption[:100], row)
-            kw = row.get("keywords") or ""
-            _add_meme_key(keywords, kw, row)
-            for word in re.split(r"\s+", kw):
-                _add_meme_key(keywords, word, row)
-            hay = []
-            parts = []
-            for s in (row.get("caption"), row.get("keywords"), row.get("file_name")):
-                f = _fold_caption(s)
-                if not f:
-                    continue
-                l = _loose_caption(s)
-                hay.append(f)
-                if l and l != f:
-                    hay.append(l)
-                parts.append(str(s or ""))
-            tokens = list(dict.fromkeys(_split_desc_tokens(" ".join(parts))))
-            search.append({"hay": hay, "tokens": tokens, "row": row})
-        idx = {"caption": captions, "keyword": keywords, "search": search, "rows": rows, "at": time.time()}
-        _meme_cache["idx"] = idx
-        _meme_cache["at"] = time.time()
-        return idx
-
-
-def match_meme(desc):
-    """把 [表情: 描述] 的描述匹配到图库里的那张图（返回 API 里的 row，可能为 None）。"""
-    raw = str(desc or "").strip()
-    if not raw:
-        return None
-    idx = _meme_index()
-    forms = (raw, _fold_caption(raw), _loose_caption(raw))
-    for mp in (idx["caption"], idx["keyword"]):
-        for form in forms:
-            row = mp.get(form)
-            if row:
-                return row
-    needles = list(dict.fromkeys(_loose_caption(t) for t in _split_desc_tokens(raw)))
-    needles = [n for n in needles if n]
-    best = None
-    best_len = 0
-    best_count = 0
-    for item in idx["search"]:
-        longest = 0
-        count = 0
-        for needle in needles:
-            ln = len(needle) if any(needle in h for h in item["hay"]) else 0
-            for token in item["tokens"]:
-                t = _loose_caption(token)
-                if t and (needle in t or t in needle):
-                    ln = max(ln, min(len(needle), len(t)))
-            if ln:
-                longest = max(longest, ln)
-                count += 1
-        if longest > best_len or (longest == best_len and count > best_count):
-            best = item["row"]
-            best_len = longest
-            best_count = count
-    return best
-
-
-def meme_image(desc=None, path=None):
-    """取表情图片字节：path 是 API 里的 "packId/rel"，desc 则先走 match_meme。返回 (bytes, content_type)。"""
-    rel = path or ""
-    if not rel:
-        row = match_meme(desc)
-        if not row:
-            return None
-        rel = row.get("path") or ""
-    if not rel:
-        return None
-    url = "/dsh-memes/" + "/".join(urllib.parse.quote(seg) for seg in rel.split("/"))
-    return http_get_bytes(url, timeout=30)
-
-
-def meme_list(q="", limit=60, offset=0):
-    """列出图库（维护/浏览用），q 按 caption/keywords/file_name 子串筛。"""
-    idx = _meme_index()
-    q = str(q or "").strip().lower()
-    matched = []
-    for row in idx["rows"]:
-        hay = " ".join(str(row.get(k) or "") for k in ("caption", "keywords", "file_name")).lower()
-        if q and q not in hay:
-            continue
-        matched.append(row)
-    try:
-        offset = max(0, int(offset))
-    except Exception:
-        offset = 0
-    return matched[offset:offset + max(0, int(limit))]
-
-
-# ---------- 会话附件（用户发的图片等，~/.dsh/attachments/v1/objects/<前2位>/<sha256>） ----------
-
-ATTACH_ROOT = os.path.join(os.path.expanduser("~"), ".dsh", "attachments", "v1", "objects")
-
-
-def attachment_bytes(aid):
-    """attachmentId 形如 sha256:<64位hex>，返回 (bytes, content_type) 或 None。"""
-    m = re.match(r"^sha256:([0-9a-f]{64})$", str(aid or "").strip().lower())
-    if not m:
-        return None
-    h = m.group(1)
-    fp = os.path.join(ATTACH_ROOT, h[:2], h)
-    if not os.path.isfile(fp):
-        return None
-    try:
-        with open(fp, "rb") as f:
-            data = f.read()
-    except Exception:
-        return None
-    ctype = "application/octet-stream"
-    if data[:3] == b"\xff\xd8\xff":
-        ctype = "image/jpeg"
-    elif data[:8] == b"\x89PNG\r\n\x1a\n":
-        ctype = "image/png"
-    elif data[:6] in (b"GIF87a", b"GIF89a"):
-        ctype = "image/gif"
-    elif data[:4] == b"RIFF" and data[8:12] == b"WEBP":
-        ctype = "image/webp"
-    return data, ctype
-
-
-# ---------- 插件管理（DSH pluginManager） ----------
-
-def plugin_bundles():
-    """当前 profile 的插件包（bundle）列表，供手机端插件管理页使用。"""
-    raw = rpc("pluginManager/listBundles", {}, with_request=False, timeout=30) or []
-    out = []
-    for b in raw:
-        if not isinstance(b, dict):
-            continue
-        meta = b.get("meta") or {}
-        title = meta.get("title") or b.get("name") or ""
-        if isinstance(title, dict):
-            title = title.get("zh") or title.get("en") or b.get("name") or ""
-        desc = meta.get("description") or b.get("description") or ""
-        if isinstance(desc, dict):
-            desc = desc.get("zh") or desc.get("en") or ""
-        out.append({
-            "name": b.get("name") or "",
-            "title": str(title),
-            "version": b.get("version") or "",
-            "description": str(desc)[:240],
-            "enabled": bool(b.get("enabled")),
-            "installed": bool(b.get("installed")),
-            "optional": bool(b.get("optional")),
-            "removable": bool(b.get("removable")),
-            "official": bool(b.get("official")),
-            "readOnlyReason": b.get("readOnlyReason") or "",
-        })
-    return out
-
-
-def plugin_set_bundle(name, enabled):
-    return rpc("pluginManager/setBundleEnabled", {"name": name, "enabled": bool(enabled)},
-               with_request=False, timeout=30)
+def file_sha256(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        for chunk in iter(lambda: handle.read(65536), b""):
+            digest.update(chunk)
+    return digest.hexdigest()

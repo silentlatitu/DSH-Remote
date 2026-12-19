@@ -1,26 +1,30 @@
-# Runtime secrets and local-only state (never commit)
+__pycache__/
+*.py[cod]
+*.log
+*.idsig
+*.keystore
+*keystore-password.txt
 bridge/bridge-token.txt
 bridge/tunnel_url.txt
 bridge/file_roots.json
+bridge/freelane.py
 bridge/cloudflared.exe
-bridge/*.log
-bridge/bridge.out.log
-bridge/bridge.err.log
-bridge/__pycache__/
-__pycache__/
-*.pyc
-
-# Build outputs / local release staging
-android/build/
-android/DSHRemote-debug.apk.idsig
+bridge/rpc-cache/
+build/
 dist/
-*.idsig
-
-# Editor / OS
-.vs/
+.android-sdk/
+.venv/
+.build/
+.cargo/
+.rustup/
+.tools/
+rust/target/
+.ruff_cache/
+android/DSHRemote-debug.apk
+android/.build/
+android/.debug-keystore/
+entry/build/
+.hvigor/
 .idea/
-Thumbs.db
+.local.properties
 .DS_Store
-
-# Signing keys (never commit private keys)
-android/*.keystore
