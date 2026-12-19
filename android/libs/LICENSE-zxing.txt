@@ -1,0 +1,3 @@
+ZXing core 3.5.3 is licensed under the Apache License, Version 2.0.
+Source: https://github.com/zxing/zxing
+Binary: https://repo1.maven.org/maven2/com/google/zxing/core/3.5.3/core-3.5.3.jar

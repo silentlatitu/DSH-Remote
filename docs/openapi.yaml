@@ -1,0 +1,391 @@
+openapi: 3.1.0
+info:
+  title: DSH Remote Bridge API
+  version: 1.1.0
+  description: Local Windows bridge for DSH sessions and remote computer control.
+servers:
+  - url: http://127.0.0.1:8770
+security:
+  - tokenHeader: []
+components:
+  securitySchemes:
+    tokenHeader:
+      type: apiKey
+      in: header
+      name: X-Bridge-Token
+    tokenQuery:
+      type: apiKey
+      in: query
+      name: t
+  parameters:
+    sid:
+      name: sid
+      in: query
+      required: true
+      schema: { type: string, pattern: '^[0-9a-zA-Z_-]{8,64}$' }
+    limit:
+      name: limit
+      in: query
+      schema: { type: integer, minimum: 1, maximum: 200, default: 60 }
+  schemas:
+    Error:
+      type: object
+      required: [ok, error]
+      properties:
+        ok: { const: false }
+        error: { type: string, examples: [dsh_busy, unauthorized, overload] }
+    Session:
+      type: object
+      required: [id, title, cwd, running, pinned, archived]
+      properties:
+        id: { type: string }
+        title: { type: string }
+        cwd: { type: string }
+        running: { type: boolean }
+        updatedAt: { type: number }
+        model: { type: string }
+        permission: { type: string }
+        pinned: { type: boolean }
+        archived: { type: boolean }
+    Message:
+      type: object
+      properties:
+        role: { type: string, enum: [user, assistant, system, tool] }
+        seq: { type: number }
+        messageId: { type: string }
+        text: { type: string }
+        reasoning: { type: string }
+        images: { type: array, items: {} }
+        files: { type: array, items: {} }
+        tools: { type: array, items: {} }
+    Send:
+      type: object
+      required: [text, requestId]
+      properties:
+        sid: { type: string }
+        text: { type: string, maxLength: 65536 }
+        mode: { type: string, enum: [auto, queue, steer], default: auto }
+        requestId: { type: string, format: uuid }
+        provider: { type: string }
+        model: { type: string }
+        reasoningEffort: { type: string }
+        images: { type: array, maxItems: 9, items: { type: string, contentEncoding: base64 } }
+        files: { type: array, items: { type: object } }
+        cwd: { type: string }
+        agentPreset: { type: string }
+  responses:
+    Error:
+      description: Business or DSH error
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+    Json:
+      description: Successful JSON envelope
+      content:
+        application/json:
+          schema:
+            type: object
+            required: [ok]
+            properties: { ok: { const: true } }
+            additionalProperties: true
+paths:
+  /api/backend:
+    get:
+      description: Return the backend used for subsequent new sessions and the available backend list.
+      responses:
+        '200':
+          description: Active backend
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  ok: { const: true }
+                  backend: { type: string, enum: [dsh, kimi] }
+                  backends:
+                    type: array
+                    items:
+                      type: object
+                      properties:
+                        id: { type: string, enum: [dsh, kimi] }
+                        name: { type: string }
+                        available: { type: boolean }
+    post:
+      description: Select the backend for subsequent new sessions. Existing sessions keep their own backend.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [backend]
+              properties:
+                backend: { type: string, enum: [dsh, kimi] }
+      responses: { '200': { $ref: '#/components/responses/Json' }, default: { $ref: '#/components/responses/Error' } }
+  /api/ping:
+    get:
+      responses:
+        '200':
+          description: Bridge liveness
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  ok: { const: true }
+                  time: { type: number }
+                  host: { type: string }
+                  clientPlatform: { type: string, enum: [android, harmony, windows, unknown] }
+  /api/status:
+    get:
+      responses: { '200': { $ref: '#/components/responses/Json' }, '502': { $ref: '#/components/responses/Error' } }
+  /api/endpoints:
+    get:
+      responses:
+        '200':
+          description: LAN endpoints
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  ok: { const: true }
+                  endpoints:
+                    type: array
+                    items:
+                      type: object
+                      properties:
+                        url: { type: string, format: uri }
+                        type: { const: lan }
+                        ip: { type: string, format: ipv4 }
+                        mac: { type: string }
+  /api/launch:
+    post:
+      responses: { '200': { $ref: '#/components/responses/Json' }, default: { $ref: '#/components/responses/Error' } }
+  /api/exec:
+    post:
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [cmd]
+              properties: { cmd: { type: string, maxLength: 65536 } }
+      responses: { '200': { $ref: '#/components/responses/Json' }, default: { $ref: '#/components/responses/Error' } }
+  /api/apk:
+    get:
+      security: [{ tokenHeader: [] }, { tokenQuery: [] }]
+      parameters:
+        - { name: Range, in: header, schema: { type: string, example: 'bytes=0-65535' } }
+      responses:
+        '200': { description: APK, content: { application/vnd.android.package-archive: { schema: { type: string, format: binary } } } }
+        '206': { description: APK range, content: { application/vnd.android.package-archive: { schema: { type: string, format: binary } } } }
+  /api/apk/info:
+    get:
+      responses:
+        '200':
+          description: APK metadata
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  ok: { const: true }
+                  versionCode: { type: integer }
+                  versionName: { type: string }
+                  size: { type: integer }
+                  sha256: { type: string, pattern: '^[0-9a-f]{64}$' }
+                  mtime: { type: number }
+  /api/dsh/sessions:
+    get:
+      parameters:
+        - { $ref: '#/components/parameters/limit' }
+        - { name: archived, in: query, schema: { type: string, enum: [all, exclude, only], default: all } }
+      responses:
+        '200':
+          description: Sessions
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  ok: { const: true }
+                  sessions: { type: array, items: { $ref: '#/components/schemas/Session' } }
+        '502': { $ref: '#/components/responses/Error' }
+  /api/dsh/history:
+    get:
+      parameters:
+        - { $ref: '#/components/parameters/sid' }
+        - { $ref: '#/components/parameters/limit' }
+        - { name: before, in: query, schema: { type: string } }
+      responses:
+        '200':
+          description: History
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  ok: { const: true }
+                  messages: { type: array, items: { $ref: '#/components/schemas/Message' } }
+                  hasMore: { type: boolean }
+        '502': { $ref: '#/components/responses/Error' }
+  /api/dsh/send:
+    post:
+      requestBody:
+        required: true
+        content: { application/json: { schema: { $ref: '#/components/schemas/Send' } } }
+      responses: { '200': { $ref: '#/components/responses/Json' }, default: { $ref: '#/components/responses/Error' } }
+  /api/dsh/new:
+    post:
+      responses: { '200': { $ref: '#/components/responses/Json' }, default: { $ref: '#/components/responses/Error' } }
+  /api/dsh/rename:
+    post:
+      responses: { '200': { $ref: '#/components/responses/Json' }, default: { $ref: '#/components/responses/Error' } }
+  /api/dsh/pin:
+    post:
+      responses: { '200': { $ref: '#/components/responses/Json' }, default: { $ref: '#/components/responses/Error' } }
+  /api/dsh/archive:
+    post:
+      responses: { '200': { $ref: '#/components/responses/Json' }, default: { $ref: '#/components/responses/Error' } }
+  /api/dsh/retry:
+    post:
+      responses: { '200': { $ref: '#/components/responses/Json' }, default: { $ref: '#/components/responses/Error' } }
+  /api/dsh/cancel:
+    post:
+      responses: { '200': { $ref: '#/components/responses/Json' }, default: { $ref: '#/components/responses/Error' } }
+  /api/dsh/model:
+    post:
+      responses: { '200': { $ref: '#/components/responses/Json' }, default: { $ref: '#/components/responses/Error' } }
+  /api/dsh/permission:
+    post:
+      responses: { '200': { $ref: '#/components/responses/Json' }, default: { $ref: '#/components/responses/Error' } }
+  /api/dsh/preset:
+    post:
+      responses: { '200': { $ref: '#/components/responses/Json' }, default: { $ref: '#/components/responses/Error' } }
+  /api/dsh/presets:
+    get:
+      responses: { '200': { $ref: '#/components/responses/Json' }, default: { $ref: '#/components/responses/Error' } }
+  /api/dsh/context:
+    get:
+      parameters: [{ name: sid, in: query, schema: { type: string } }]
+      responses: { '200': { $ref: '#/components/responses/Json' }, default: { $ref: '#/components/responses/Error' } }
+  /api/dsh/state:
+    get:
+      parameters: [{ $ref: '#/components/parameters/sid' }]
+      responses: { '200': { $ref: '#/components/responses/Json' }, default: { $ref: '#/components/responses/Error' } }
+  /api/dsh/stats:
+    get:
+      parameters: [{ $ref: '#/components/parameters/sid' }]
+      responses: { '200': { $ref: '#/components/responses/Json' }, default: { $ref: '#/components/responses/Error' } }
+  /api/dsh/generated:
+    get:
+      parameters: [{ $ref: '#/components/parameters/sid' }, { name: refresh, in: query, schema: { type: string } }]
+      responses: { '200': { $ref: '#/components/responses/Json' }, default: { $ref: '#/components/responses/Error' } }
+  /api/dsh/trajectory:
+    get:
+      parameters: [{ $ref: '#/components/parameters/sid' }, { name: limit, in: query, schema: { type: integer, default: 160 } }]
+      responses: { '200': { $ref: '#/components/responses/Json' }, default: { $ref: '#/components/responses/Error' } }
+  /api/dsh/search:
+    get:
+      parameters: [{ name: q, in: query, required: true, schema: { type: string } }, { name: scan, in: query, schema: { type: integer } }]
+      responses: { '200': { $ref: '#/components/responses/Json' }, default: { $ref: '#/components/responses/Error' } }
+  /api/dsh/export:
+    get:
+      parameters: [{ $ref: '#/components/parameters/sid' }]
+      responses: { '200': { description: Text export, content: { text/plain: { schema: { type: string } } } } }
+  /api/dsh/feedback:
+    post:
+      responses: { '200': { $ref: '#/components/responses/Json' }, default: { $ref: '#/components/responses/Error' } }
+  /api/dsh/plugin:
+    post:
+      responses: { '200': { $ref: '#/components/responses/Json' }, default: { $ref: '#/components/responses/Error' } }
+  /api/dsh/plugins:
+    get:
+      responses: { '200': { $ref: '#/components/responses/Json' }, default: { $ref: '#/components/responses/Error' } }
+  /api/dsh/stream:
+    get:
+      parameters: [{ $ref: '#/components/parameters/sid' }]
+      responses:
+        '200':
+          description: SSE frames reasoning, delta, turn/start, turn/end, tool/call, tool/result, state, error
+          content: { text/event-stream: { schema: { type: string } } }
+  /api/dsh/attachment:
+    get:
+      parameters: [{ name: id, in: query, required: true, schema: { type: string, pattern: '^sha256:[0-9a-f]{64}$' } }]
+      responses: { '200': { description: Attachment bytes, content: { application/octet-stream: {} } } }
+  /api/dsh/meme/image:
+    get:
+      responses: { '200': { description: Image bytes, content: { image/*: {} } }, '404': { $ref: '#/components/responses/Error' } }
+  /api/dsh/memes:
+    get:
+      responses: { '200': { $ref: '#/components/responses/Json' }, default: { $ref: '#/components/responses/Error' } }
+  /api/files/list:
+    get:
+      parameters: [{ $ref: '#/components/parameters/sid' }, { name: path, in: query, schema: { type: string, maxLength: 1024 } }]
+      responses: { '200': { $ref: '#/components/responses/Json' }, default: { $ref: '#/components/responses/Error' } }
+  /api/files/read:
+    get:
+      parameters: [{ $ref: '#/components/parameters/sid' }, { name: path, in: query, schema: { type: string, maxLength: 1024 } }]
+      responses: { '200': { $ref: '#/components/responses/Json' }, default: { $ref: '#/components/responses/Error' } }
+  /api/files/raw:
+    get:
+      parameters: [{ name: root, in: query, required: true, schema: { type: string } }, { name: path, in: query, required: true, schema: { type: string } }]
+      responses: { '200': { description: File bytes, content: { application/octet-stream: {} } }, '403': { $ref: '#/components/responses/Error' } }
+  /api/files/stat:
+    get:
+      parameters: [{ name: path, in: query, required: true, schema: { type: string } }]
+      responses: { '200': { $ref: '#/components/responses/Json' }, default: { $ref: '#/components/responses/Error' } }
+  /api/shell/open:
+    post:
+      responses: { '200': { $ref: '#/components/responses/Json' }, default: { $ref: '#/components/responses/Error' } }
+  /api/shell/write:
+    post:
+      responses: { '200': { $ref: '#/components/responses/Json' }, default: { $ref: '#/components/responses/Error' } }
+  /api/shell/read:
+    get:
+      parameters: [{ name: since, in: query, schema: { type: integer, default: 0 } }]
+      responses: { '200': { $ref: '#/components/responses/Json' }, default: { $ref: '#/components/responses/Error' } }
+  /api/shell/close:
+    post:
+      responses: { '200': { $ref: '#/components/responses/Json' }, default: { $ref: '#/components/responses/Error' } }
+  /api/client/exit:
+    post:
+      responses: { '200': { $ref: '#/components/responses/Json' } }
+  /api/power:
+    post:
+      responses: { '200': { $ref: '#/components/responses/Json' }, default: { $ref: '#/components/responses/Error' } }
+  /api/mouse:
+    post:
+      responses: { '200': { $ref: '#/components/responses/Json' }, default: { $ref: '#/components/responses/Error' } }
+  /api/keyboard:
+    post:
+      responses: { '200': { $ref: '#/components/responses/Json' }, default: { $ref: '#/components/responses/Error' } }
+  /api/wol:
+    post:
+      responses: { '200': { $ref: '#/components/responses/Json' }, default: { $ref: '#/components/responses/Error' } }
+  /api/screens:
+    get:
+      responses: { '200': { $ref: '#/components/responses/Json' } }
+  /api/screen.jpg:
+    get:
+      parameters: [{ name: monitor, in: query, schema: { type: integer, default: -1 } }, { name: w, in: query, schema: { type: integer, default: 1280 } }]
+      responses: { '200': { description: JPEG frame, content: { image/jpeg: { schema: { type: string, format: binary } } } } }
+  /api/stt:
+    post:
+      requestBody: { required: true, content: { audio/wav: { schema: { type: string, format: binary } } } }
+      responses: { '200': { $ref: '#/components/responses/Json' }, default: { $ref: '#/components/responses/Error' } }
+  /api/metrics:
+    get:
+      responses:
+        '200':
+          description: JSON metrics or Prometheus text when Accept is text/plain
+          content:
+            application/json: { schema: { type: object, additionalProperties: true } }
+            text/plain: { schema: { type: string } }
+  /pair:
+    get:
+      security: []
+      description: Loopback-only pairing page. Add ?data=1 for JSON and QR SVG.
+      responses: { '200': { description: Pairing HTML or JSON }, '403': { $ref: '#/components/responses/Error' } }

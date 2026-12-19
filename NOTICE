@@ -1,0 +1,9 @@
+DSH Remote is an independent project and is not affiliated with or endorsed by DeepSeek.
+
+This distribution does not contain the DeepSeek Harness/DSH NEXT application, DSH account data, third-party plugin assets, freelane proxy code, signing keys, access tokens, or logs.
+
+Third-party components:
+- ZXing core: Apache License 2.0.
+- cloudflared: distributed separately under Cloudflare's binary license.
+- DeepSeek Harness / DSH NEXT: supplied by the user under its own terms.
+- Kimi Code CLI: supplied by the user under Moonshot AI's terms and accessed through the user's local `kimi web` service.

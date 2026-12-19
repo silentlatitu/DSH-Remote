@@ -1,0 +1,45 @@
+name: CI
+on: [push, pull_request]
+jobs:
+  test:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: { python-version: '3.12' }
+      - run: python -m pip install ruff bandit
+      - run: python -m py_compile bridge/bridge.py bridge/dshapi.py bridge/dshstream.py bridge/kimibackend.py bridge/qrcodegen.py
+      - run: ruff check bridge tests
+      - run: bandit -q -r bridge -s B101,B104,B310,B404,B603,B607
+      - run: python -m unittest discover -s tests -v
+  android:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with: { distribution: temurin, java-version: '17' }
+      - uses: android-actions/setup-android@v3
+      - run: sdkmanager "platforms;android-36" "build-tools;36.0.0"
+      - run: powershell -File android/build.ps1
+      - uses: actions/upload-artifact@v4
+        with: { name: DSHRemote-debug, path: android/DSHRemote-debug.apk }
+  rust:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo test --manifest-path rust/Cargo.toml
+      - run: cargo build --release --manifest-path rust/Cargo.toml
+      - uses: actions/upload-artifact@v4
+        with: { name: dsh-remote-native, path: rust/target/release/dsh-remote-native.exe }
+  harmony:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: powershell -File harmony/build.ps1 -CheckOnly
+  powershell:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: Install-Module PSScriptAnalyzer -Force -Scope CurrentUser
+      - run: Invoke-ScriptAnalyzer -Path packaging,android/build.ps1 -Severity Error -Recurse

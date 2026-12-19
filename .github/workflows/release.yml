@@ -1,0 +1,39 @@
+name: Release
+on:
+  push:
+    tags: ['v*']
+jobs:
+  release:
+    runs-on: windows-latest
+    permissions: { contents: write }
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: { python-version: '3.12' }
+      - uses: actions/setup-java@v4
+        with: { distribution: temurin, java-version: '17' }
+      - uses: android-actions/setup-android@v3
+      - uses: dtolnay/rust-toolchain@stable
+      - run: sdkmanager "platforms;android-36" "build-tools;36.0.0"
+      - run: python -m unittest discover -s tests -v
+      - shell: powershell
+        env:
+          KEYSTORE_B64: ${{ secrets.DSH_KEYSTORE_B64 }}
+        run: |
+          New-Item dist/release-signing -ItemType Directory -Force
+          [IO.File]::WriteAllBytes("$PWD/dist/release-signing/dsh-remote-release.keystore", [Convert]::FromBase64String($env:KEYSTORE_B64))
+      - shell: powershell
+        env:
+          DSH_KEYSTORE: ${{ github.workspace }}/dist/release-signing/dsh-remote-release.keystore
+          DSH_KEY_ALIAS: ${{ secrets.DSH_KEY_ALIAS }}
+          DSH_KEYSTORE_PASSWORD: ${{ secrets.DSH_KEYSTORE_PASSWORD }}
+        run: |
+          powershell -File rust/build.ps1
+          powershell -File android/build.ps1 -Release
+          powershell -File packaging/Build-PublicZip.ps1
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            android/DSHRemote-debug.apk
+            dist/*.zip
+            dist/*.sha256
