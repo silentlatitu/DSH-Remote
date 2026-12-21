@@ -610,6 +610,41 @@ def ws_list(sid: str, path: str) -> Any:
     return rpc("workspace/list", {"sessionId": sid, "sid": sid, "path": path})
 
 
+def list_directories(path: str = "") -> dict[str, Any]:
+    raw = str(path or "").strip()
+    dirs: list[dict[str, str]] = []
+    if not raw:
+        if os.name == "nt":
+            for letter in "ABCDEFGHIJKLMNOPQRSTUVWXYZ":
+                drive = Path(f"{letter}:\\")
+                try:
+                    if drive.is_dir():
+                        dirs.append({"name": f"{letter}:\\", "path": str(drive)})
+                except OSError:
+                    continue
+            return {"path": "", "parent": "", "dirs": dirs}
+        raw = "/"
+    try:
+        current = Path(raw).expanduser().resolve(strict=True)
+    except (OSError, RuntimeError) as exc:
+        raise DshError("Folder not found", "not_found") from exc
+    if not current.is_dir():
+        raise DshError("Not a folder", "not_directory")
+    try:
+        with os.scandir(current) as entries:
+            for entry in entries:
+                try:
+                    if entry.is_dir():
+                        dirs.append({"name": entry.name, "path": str(Path(entry.path))})
+                except OSError:
+                    continue
+    except OSError as exc:
+        raise DshError("Cannot read folder", "permission_denied") from exc
+    dirs.sort(key=lambda item: item["name"].casefold())
+    parent = str(current.parent) if current.parent != current else ""
+    return {"path": str(current), "parent": parent, "dirs": dirs}
+
+
 def ws_read(sid: str, path: str) -> Any:
     return rpc("workspace/read", {"sessionId": sid, "sid": sid, "path": path, "maxBytes": 200000})
 
