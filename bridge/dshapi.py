@@ -12,6 +12,7 @@ import os
 from pathlib import Path
 import re
 import socket
+import sqlite3
 import subprocess
 import threading
 import time
@@ -652,26 +653,77 @@ def attachment_path(attachment_id: str) -> Path:
     return path
 
 
-def _meme_roots() -> list[Path]:
+def _meme_flat_roots() -> list[Path]:
     configured = os.environ.get("DSH_MEME_DIR", "")
     roots = [Path(item) for item in configured.split(os.pathsep) if item]
     roots.extend([DSH_HOME / "memes", DSH_HOME / "meme", DSH_HOME / "stickers"])
     return [root for root in roots if root.is_dir()]
 
 
+def _meme_pack_root() -> Path:
+    return DSH_HOME / "meme-packs"
+
+
+def _meme_roots() -> list[Path]:
+    roots = _meme_flat_roots()
+    packs = _meme_pack_root()
+    if packs.is_dir():
+        roots.append(packs)
+    return roots
+
+
+def _pack_meme_items() -> list[dict[str, Any]]:
+    root = _meme_pack_root()
+    if not root.is_dir():
+        return []
+    items: list[dict[str, Any]] = []
+    for db_path in sorted(root.glob("*/index.db")):
+        pack_root = db_path.parent.resolve()
+        try:
+            con = sqlite3.connect(f"file:{db_path.as_posix()}?mode=ro", uri=True)
+            rows = con.execute("select path, tag, caption, keywords, mtime from memes").fetchall()
+            con.close()
+        except sqlite3.Error:
+            continue
+        for relative_path, tag, caption, keywords, mtime in rows:
+            path = (pack_root / str(relative_path)).resolve()
+            try:
+                path.relative_to(pack_root)
+            except ValueError:
+                continue
+            if not path.is_file():
+                continue
+            desc = str(caption or "").strip() or path.stem.replace("_", " ").replace("-", " ")
+            stat = path.stat()
+            items.append({"desc": desc, "path": str(path), "size": stat.st_size,
+                          "mtime": mtime or stat.st_mtime, "tag": str(tag or ""),
+                          "keywords": str(keywords or "")})
+    return items
+
+
 def meme_list(query: str = "", limit: int = 50, offset: int = 0) -> list[dict[str, Any]]:
     items = []
-    for root in _meme_roots():
+    needle = query.casefold().strip()
+    for root in _meme_flat_roots():
         for path in root.rglob("*"):
             if path.suffix.lower() not in {".png", ".jpg", ".jpeg", ".gif", ".webp"}:
                 continue
             desc = path.stem.replace("_", " ").replace("-", " ")
-            if query and query.casefold() not in desc.casefold() and query.casefold() not in str(path).casefold():
-                continue
             stat = path.stat()
             items.append({"desc": desc, "path": str(path), "size": stat.st_size, "mtime": stat.st_mtime})
-    items.sort(key=lambda item: item["desc"])
-    return items[max(0, offset):max(0, offset) + max(1, min(limit, 200))]
+    items.extend(_pack_meme_items())
+    if needle:
+        items = [item for item in items if needle in item["desc"].casefold()
+                 or needle in str(item["path"]).casefold()
+                 or needle in str(item.get("keywords", "")).casefold()]
+    items.sort(key=lambda item: (item["desc"].casefold(), item["path"]))
+    unique = []
+    seen_paths = set()
+    for item in items:
+        if item["path"] not in seen_paths:
+            seen_paths.add(item["path"])
+            unique.append(item)
+    return unique[max(0, offset):max(0, offset) + max(1, min(limit, 200))]
 
 
 def match_meme(desc: str = "", path: str = "") -> Path:
@@ -681,7 +733,7 @@ def match_meme(desc: str = "", path: str = "") -> Path:
             return candidate
         raise DshError("Meme not found", "not_found")
     needle = desc.casefold().strip()
-    for item in meme_list():
+    for item in meme_list(desc, 200) if needle else []:
         if needle and (needle == item["desc"].casefold() or needle in item["desc"].casefold()):
             return Path(item["path"])
     raise DshError("Meme not found", "not_found")
