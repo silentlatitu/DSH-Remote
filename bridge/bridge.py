@@ -1147,6 +1147,8 @@ class Handler(BaseHTTPRequestHandler):
             self.send_file(dshapi.match_meme(self.q1("desc"), self.q1("path")))
         elif route == "/api/dsh/memes":
             self.send_json({"ok": True, "items": dshapi.meme_list(self.q1("q"), int(self.q1("limit", "50")), int(self.q1("offset", "0")))})
+        elif route == "/api/fs/dirs":
+            self.send_json({"ok": True, **dshapi.list_directories(self.q1("path"))})
         elif route == "/api/files/list":
             sid = self.valid_sid(self.q1("sid"))
             path = self.q1("path")

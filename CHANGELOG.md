@@ -4,10 +4,15 @@ All notable changes follow Keep a Changelog and Semantic Versioning.
 
 ## [Unreleased]
 
+### Added
+- New-session dialog can choose recent working directories, browse any local folder (including drives), and pick an Agent Preset; manual entry is still available.
+- Show pending image thumbnails and file chips before sending; tap an attachment to remove it before sending.
+
 ### Fixed
 - Keep chat model, permission, and send-mode controls visible above the message list and refresh their labels after loading context.
 - Summarize tool calls in chat history instead of exposing raw JSON arguments.
 - Render `[表情: ...]` messages using installed meme-pack indexes with compact image sizing.
+- Keep chosen new-session values when opening another picker, and show a visible model fallback for sessions without a selected model.
 
 ## [1.1.8] - 2026-12-20
 

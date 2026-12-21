@@ -93,6 +93,7 @@ import java.util.Date;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -135,6 +136,7 @@ public final class MainActivity extends Activity {
     private LinearLayout chatList;
     private TextView streamThinkView, streamTextView, pendingView, toolStatusView;
     private TextView chatModelChip, chatPermissionChip, chatModeChip;
+    private LinearLayout pendingPreviewBox;
     private EditText chatInput;
     private final StringBuilder streamBuf = new StringBuilder(), reasonBuf = new StringBuilder();
     private volatile HttpURLConnection streamConn;
@@ -436,9 +438,57 @@ public final class MainActivity extends Activity {
             .setPositiveButton("保存", (d, w) -> postSimple("/api/dsh/rename", json("sid", id, "title", e.getText().toString()), () -> loadSessions(true))).show();
     }
     private void showNewSession() {
-        LinearLayout box = vertical(); EditText cwd = input("工作目录（可留空）", ""); EditText preset = input("Agent Preset（可留空）", ""); box.addView(cwd); box.addView(preset);
+        LinearLayout box = vertical(); EditText cwd = input("工作目录（可留空）", ""); EditText preset = input("Agent Preset（可留空）", "");
+        cwd.setSaveEnabled(false); preset.setSaveEnabled(false);
+        LinearLayout cwdRow = new LinearLayout(this); cwdRow.setOrientation(LinearLayout.HORIZONTAL); cwdRow.addView(cwd, new LinearLayout.LayoutParams(0, -2, 1));
+        Button pickCwd = button("选择", v -> chooseWorkingDirectory(cwd)); cwdRow.addView(pickCwd);
+        LinearLayout presetRow = new LinearLayout(this); presetRow.setOrientation(LinearLayout.HORIZONTAL); presetRow.addView(preset, new LinearLayout.LayoutParams(0, -2, 1));
+        Button pickPreset = button("选择", v -> chooseAgentPreset(preset)); presetRow.addView(pickPreset);
+        box.addView(cwdRow); box.addView(presetRow);
         new AlertDialog.Builder(this).setTitle("新建会话").setView(box).setNegativeButton("取消", null).setPositiveButton("创建", (d, w) ->
             async(() -> new JSONObject(httpPost("/api/dsh/new", json("cwd", cwd.getText().toString(), "agentPreset", preset.getText().toString()))), result -> showChat(result.optString("sid"), "新会话"))).show();
+    }
+    private void chooseWorkingDirectory(EditText target) {
+        LinkedHashSet<String> dirs = new LinkedHashSet<>();
+        synchronized (sessions) { for (JSONObject session : sessions) { String path = session.optString("cwd", "").trim(); if (!path.isEmpty()) dirs.add(path); } }
+        String current = target.getText().toString().trim(); if (!current.isEmpty()) dirs.add(current);
+        ArrayList<String> values = new ArrayList<>(); ArrayList<String> labels = new ArrayList<>();
+        values.add(""); labels.add("浏览其他文件夹…");
+        values.add(""); labels.add("留空（使用默认目录）");
+        for (String path : dirs) { values.add(path); labels.add(path); }
+        new AlertDialog.Builder(this).setTitle("选择工作目录").setItems(labels.toArray(new String[0]), (d, which) -> {
+            if (which == 0) browseWorkingDirectory(target, "");
+            else target.setText(values.get(which));
+        }).setNegativeButton("取消", null).show();
+    }
+    private void browseWorkingDirectory(EditText target, String path) {
+        async(() -> new JSONObject(httpGet("/api/fs/dirs?path=" + enc(path))), result -> showWorkingDirectoryChooser(target, result));
+    }
+    private void showWorkingDirectoryChooser(EditText target, JSONObject result) {
+        String current = result.optString("path", ""); String parent = result.optString("parent", "");
+        JSONArray rows = result.optJSONArray("dirs");
+        ArrayList<String> labels = new ArrayList<>(); ArrayList<String> actions = new ArrayList<>();
+        if (!current.isEmpty()) { labels.add("✓ 使用这个文件夹"); actions.add("__select__"); }
+        if (!current.isEmpty()) { labels.add("↑ 上一级" + (parent.isEmpty() ? "（磁盘列表）" : "")); actions.add(parent); }
+        for (int i = 0; rows != null && i < rows.length(); i++) { JSONObject row = rows.optJSONObject(i); String name = row == null ? "" : row.optString("name", ""); String path = row == null ? "" : row.optString("path", ""); if (!name.isEmpty() && !path.isEmpty()) { labels.add("📁 " + name); actions.add(path); } }
+        if (labels.isEmpty()) { toast("没有可浏览的文件夹"); return; }
+        new AlertDialog.Builder(this).setTitle(current.isEmpty() ? "选择磁盘" : current).setItems(labels.toArray(new String[0]), (d, which) -> {
+            String action = actions.get(which);
+            if ("__select__".equals(action)) target.setText(current); else browseWorkingDirectory(target, action);
+        }).setNegativeButton("取消", null).show();
+    }
+    private void chooseAgentPreset(EditText target) {
+        async(() -> new JSONObject(httpGet("/api/dsh/presets")), result -> {
+            JSONArray rows = result.optJSONArray("presets");
+            ArrayList<String> ids = new ArrayList<>(); ArrayList<String> labels = new ArrayList<>();
+            ids.add(""); labels.add("留空（使用默认）");
+            for (int i = 0; rows != null && i < rows.length(); i++) {
+                JSONObject item = rows.optJSONObject(i); String id = item == null ? "" : item.optString("id", "").trim();
+                if (id.isEmpty()) continue;
+                ids.add(id); labels.add(id + (item.optBoolean("isDefault") ? "（默认）" : ""));
+            }
+            new AlertDialog.Builder(this).setTitle("选择 Agent Preset").setItems(labels.toArray(new String[0]), (d, which) -> target.setText(ids.get(which))).setNegativeButton("取消", null).show();
+        });
     }
     private JSONObject json(Object... values) {
         JSONObject object = new JSONObject(); try { for (int i = 0; i + 1 < values.length; i += 2) object.put(String.valueOf(values[i]), values[i + 1]); } catch (JSONException ignored) { } return object;
@@ -461,11 +511,13 @@ public final class MainActivity extends Activity {
         chatList = vertical(); page.addView(chatList, new LinearLayout.LayoutParams(-1, -2));
         streamThinkView = tv("", 12, MUTED); streamTextView = tv("", 16, INK); toolStatusView = tv("", 12, BLUE); pendingView = tv("", 12, MUTED);
         page.addView(toolStatusView); page.addView(streamThinkView); page.addView(streamTextView); page.addView(pendingView);
+        pendingPreviewBox = vertical(); page.addView(pendingPreviewBox);
         LinearLayout attach = new LinearLayout(this);
         String[] labels = {"图片", "文件", "表情", "语音"}; for (String label : labels) { TextView b = chip(label, false); b.setOnClickListener(v -> chatAttachment(label)); attach.addView(b); }
         page.addView(attach); chatInput = input("发送消息…", ""); chatInput.setMinLines(2); chatInput.setMaxLines(6); page.addView(chatInput);
         LinearLayout send = new LinearLayout(this); send.addView(button("发送", v -> sendMessage())); send.addView(button("取消生成", v -> postSimple("/api/dsh/cancel", json("sid", sid), () -> toast("已取消"))));
         send.addView(button("更多", v -> chatMenu())); page.addView(send);
+        renderPendingAttachments();
         messages.clear(); streamBuf.setLength(0); reasonBuf.setLength(0); lastStreamSeq = 0; loadHistory(true); loadContext(); startStream();
         ui.postDelayed(this::loadChatStats, 300); ui.postDelayed(this::loadGeneratedFiles, 600);
     }
@@ -547,6 +599,41 @@ public final class MainActivity extends Activity {
         if (label.equals("图片")) pick(REQ_IMAGE, "image/*"); else if (label.equals("文件")) pick(REQ_FILE, "*/*");
         else if (label.equals("表情")) openMemes(); else toggleRecording();
     }
+    private void renderPendingAttachments() {
+        if (pendingPreviewBox == null) return;
+        pendingPreviewBox.removeAllViews();
+        int imageCount = pendingImages.length(), fileCount = pendingFiles.length();
+        if (imageCount + fileCount == 0) { pendingPreviewBox.setVisibility(View.GONE); return; }
+        pendingPreviewBox.setVisibility(View.VISIBLE);
+        pendingPreviewBox.addView(tv("待发送附件（" + (imageCount + fileCount) + " 项，点一下可移除）", 12, MUTED));
+        HorizontalScrollView scroll = new HorizontalScrollView(this); LinearLayout strip = new LinearLayout(this); strip.setOrientation(LinearLayout.HORIZONTAL);
+        for (int i = 0; i < imageCount; i++) {
+            final int index = i;
+            ImageView thumb = new ImageView(this); thumb.setScaleType(ImageView.ScaleType.CENTER_CROP);
+            try { byte[] bytes = Base64.decode(pendingImages.optString(i), Base64.DEFAULT); Bitmap bitmap = BitmapFactory.decodeByteArray(bytes, 0, bytes.length); if (bitmap != null) thumb.setImageBitmap(bitmap); } catch (Exception ignored) { }
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(dp(72), dp(72)); lp.setMargins(dp(4), dp(5), dp(4), dp(5)); thumb.setLayoutParams(lp);
+            thumb.setContentDescription("待发送图片 " + (i + 1) + "，点按移除");
+            thumb.setOnClickListener(v -> { removePendingImage(index); toast("已移除图片"); });
+            strip.addView(thumb);
+        }
+        for (int i = 0; i < fileCount; i++) {
+            final int index = i; JSONObject file = pendingFiles.optJSONObject(i); String name = file == null ? "文件" : file.optString("name", "文件");
+            TextView fileChip = tv("📄 " + name + "  ✕", 12, INK); fileChip.setBackground(roundStroke(CARD, 12, LINE)); fileChip.setPadding(dp(10), dp(10), dp(10), dp(10));
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-2, -2); lp.setMargins(dp(4), dp(5), dp(4), dp(5)); fileChip.setLayoutParams(lp);
+            fileChip.setContentDescription("待发送文件 " + name + "，点按移除");
+            fileChip.setOnClickListener(v -> { removePendingFile(index); toast("已移除文件"); });
+            strip.addView(fileChip);
+        }
+        scroll.addView(strip); pendingPreviewBox.addView(scroll);
+    }
+    private void removePendingImage(int index) {
+        JSONArray next = new JSONArray(); for (int i = 0; i < pendingImages.length(); i++) if (i != index) next.put(pendingImages.opt(i));
+        pendingImages = next; renderPendingAttachments();
+    }
+    private void removePendingFile(int index) {
+        JSONArray next = new JSONArray(); for (int i = 0; i < pendingFiles.length(); i++) if (i != index) next.put(pendingFiles.opt(i));
+        pendingFiles = next; renderPendingAttachments();
+    }
     private void pick(int request, String type) {
         Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT); intent.setType(type); intent.addCategory(Intent.CATEGORY_OPENABLE);
         try { startActivityForResult(intent, request); } catch (ActivityNotFoundException e) { toast("没有可用的文件选择器"); }
@@ -555,6 +642,7 @@ public final class MainActivity extends Activity {
         String text = chatInput.getText().toString(); if (text.trim().isEmpty() && pendingImages.length() == 0 && pendingFiles.length() == 0) return;
         JSONObject data = json("sid", sid, "text", text, "mode", sendMode, "requestId", UUID.randomUUID().toString(), "images", pendingImages, "files", pendingFiles);
         String requestId = data.optString("requestId"); pendingImages = new JSONArray(); pendingFiles = new JSONArray(); chatInput.setText("");
+        renderPendingAttachments();
         synchronized (messages) { messages.add(json("role", "user", "text", text, "messageId", requestId, "seq", System.currentTimeMillis())); }
         renderHistory(); pendingView.setText("排队中…"); streamBuf.setLength(0); reasonBuf.setLength(0); streamTextView.setText("");
         async(() -> new JSONObject(httpPostTimeout("/api/dsh/send", data, 60000)), result -> { if (result.optBoolean("ok")) { pendingView.setText(result.optString("mode").equals("steer") ? "插话已接受" : "排队已接受"); startStream(); } else toast(result.optString("error")); });
@@ -612,7 +700,8 @@ public final class MainActivity extends Activity {
             if (!requestedSid.equals(sid)) return;
             modelCatalog = result.optJSONObject("model") == null ? new JSONObject() : result.optJSONObject("model").optJSONObject("catalog");
             JSONObject current = result.optJSONObject("model") == null ? null : result.optJSONObject("model").optJSONObject("current");
-            if (current != null) modelLabel = current.optString("model", "模型");
+            String currentModel = current == null ? "" : current.optString("model", "").trim();
+            modelLabel = currentModel.isEmpty() ? "模型" : currentModel;
             permissionCatalog = result.optJSONObject("permission") == null ? new JSONObject() : result.optJSONObject("permission").optJSONObject("catalog");
             permLabel = result.optJSONObject("permission") == null ? "权限" : result.optJSONObject("permission").optString("current", "权限");
             updateChatChips();
@@ -972,11 +1061,12 @@ public final class MainActivity extends Activity {
     private void addImage(Uri uri) throws Exception {
         if (pendingImages.length() >= 9) throw new IOException("最多添加 9 张图片"); Bitmap bitmap = BitmapFactory.decodeStream(getContentResolver().openInputStream(uri)); if (bitmap == null) throw new IOException("图片无效");
         float ratio = Math.min(1, 1280f / Math.max(bitmap.getWidth(), bitmap.getHeight())); if (ratio < 1) bitmap = Bitmap.createScaledBitmap(bitmap, Math.round(bitmap.getWidth() * ratio), Math.round(bitmap.getHeight() * ratio), true);
-        ByteArrayOutputStream out = new ByteArrayOutputStream(); bitmap.compress(Bitmap.CompressFormat.JPEG, 85, out); pendingImages.put(Base64.encodeToString(out.toByteArray(), Base64.NO_WRAP)); ui.post(() -> toast("图片已添加（" + pendingImages.length() + "/9）"));
+        ByteArrayOutputStream out = new ByteArrayOutputStream(); bitmap.compress(Bitmap.CompressFormat.JPEG, 85, out); pendingImages.put(Base64.encodeToString(out.toByteArray(), Base64.NO_WRAP)); int count = pendingImages.length();
+        ui.post(() -> { renderPendingAttachments(); toast("图片已添加（" + count + "/9）"); });
     }
     private void addFile(Uri uri) throws Exception {
         byte[] bytes = readAll(getContentResolver().openInputStream(uri)); if (bytes.length > 12 * 1024 * 1024) throw new IOException("文件不能超过 12MB"); String name = queryName(uri);
-        pendingFiles.put(json("name", name, "data", Base64.encodeToString(bytes, Base64.NO_WRAP))); ui.post(() -> toast("文件已添加：" + name));
+        pendingFiles.put(json("name", name, "data", Base64.encodeToString(bytes, Base64.NO_WRAP))); ui.post(() -> { renderPendingAttachments(); toast("文件已添加：" + name); });
     }
     private String queryName(Uri uri) {
         try (android.database.Cursor cursor = getContentResolver().query(uri, null, null, null, null)) { if (cursor != null && cursor.moveToFirst()) { int index = cursor.getColumnIndex(android.provider.OpenableColumns.DISPLAY_NAME); if (index >= 0) return cursor.getString(index); } }
