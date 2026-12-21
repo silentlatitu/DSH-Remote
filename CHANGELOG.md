@@ -2,6 +2,13 @@
 
 All notable changes follow Keep a Changelog and Semantic Versioning.
 
+## [Unreleased]
+
+### Fixed
+- Keep chat model, permission, and send-mode controls visible above the message list and refresh their labels after loading context.
+- Summarize tool calls in chat history instead of exposing raw JSON arguments.
+- Render `[表情: ...]` messages using installed meme-pack indexes with compact image sizing.
+
 ## [1.1.8] - 2026-12-20
 
 ### Added

@@ -100,6 +100,8 @@ import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 import org.json.JSONArray;
 import org.json.JSONException;
 import org.json.JSONObject;
@@ -132,6 +134,7 @@ public final class MainActivity extends Activity {
     private ScrollView chatScroll;
     private LinearLayout chatList;
     private TextView streamThinkView, streamTextView, pendingView, toolStatusView;
+    private TextView chatModelChip, chatPermissionChip, chatModeChip;
     private EditText chatInput;
     private final StringBuilder streamBuf = new StringBuilder(), reasonBuf = new StringBuilder();
     private volatile HttpURLConnection streamConn;
@@ -397,7 +400,7 @@ public final class MainActivity extends Activity {
         if (groups.isEmpty()) list.addView(tv("暂无会话。请确认 DSH 已启动，或新建会话。", 15, MUTED));
         for (Map.Entry<String, List<JSONObject>> group : groups.entrySet()) {
             String folder = group.getKey(); boolean collapsed = collapsedGroups.contains(folder);
-            TextView head = row((collapsed ? "▸ " : "▾ ") + new File(folder).getName() + "  (" + group.getValue().size() + ")", v -> {
+            TextView head = row((collapsed ? "▸ " : "▾ ") + pathDisplayName(folder) + "  (" + group.getValue().size() + ")", v -> {
                 if (collapsed) collapsedGroups.remove(folder); else collapsedGroups.add(folder); savePrefs(); renderSessions();
             }); head.setTextColor(MUTED); head.setOnLongClickListener(v -> { copy(folder); return true; }); list.addView(head);
             if (collapsed) continue;
@@ -445,11 +448,16 @@ public final class MainActivity extends Activity {
     private void showChat(String id, String title) {
         if (currentPage != 2) pushNav(); currentPage = 2; sid = id; chatTitle = title; chatOpen = true; closeStream();
         lastStats = null; lastGeneratedFiles = null;
-        chatScroll = page(title); LinearLayout page = pageBody(chatScroll); LinearLayout chips = new LinearLayout(this);
-        TextView model = chip(modelLabel, false); model.setOnClickListener(v -> showModelPicker());
-        TextView permission = chip(permLabel, false); permission.setOnClickListener(v -> showPermPicker());
-        TextView mode = chip(sendMode.equals("steer") ? "插话" : "排队", false); mode.setOnClickListener(v -> showSteerPicker());
-        chips.addView(model); chips.addView(permission); chips.addView(mode); page.addView(chips);
+        headerTitle.setText(title); content.removeAllViews();
+        LinearLayout chips = new LinearLayout(this);
+        chatModelChip = chip(modelLabel, false); chatModelChip.setOnClickListener(v -> showModelPicker());
+        chatPermissionChip = chip(permLabel, false); chatPermissionChip.setOnClickListener(v -> showPermPicker());
+        chatModeChip = chip("自动", false); chatModeChip.setOnClickListener(v -> showSteerPicker());
+        chips.addView(chatModelChip); chips.addView(chatPermissionChip); chips.addView(chatModeChip); content.addView(chips);
+        updateChatChips();
+        chatScroll = new ScrollView(this); chatScroll.setFillViewport(true);
+        LinearLayout page = vertical(); page.setPadding(dp(10), dp(4), dp(10), dp(24)); chatScroll.addView(page); chatScroll.setTag(page);
+        content.addView(chatScroll, new LinearLayout.LayoutParams(-1, 0, 1));
         chatList = vertical(); page.addView(chatList, new LinearLayout.LayoutParams(-1, -2));
         streamThinkView = tv("", 12, MUTED); streamTextView = tv("", 16, INK); toolStatusView = tv("", 12, BLUE); pendingView = tv("", 12, MUTED);
         page.addView(toolStatusView); page.addView(streamThinkView); page.addView(streamTextView); page.addView(pendingView);
@@ -460,6 +468,11 @@ public final class MainActivity extends Activity {
         send.addView(button("更多", v -> chatMenu())); page.addView(send);
         messages.clear(); streamBuf.setLength(0); reasonBuf.setLength(0); lastStreamSeq = 0; loadHistory(true); loadContext(); startStream();
         ui.postDelayed(this::loadChatStats, 300); ui.postDelayed(this::loadGeneratedFiles, 600);
+    }
+    private void updateChatChips() {
+        if (chatModelChip != null) chatModelChip.setText(modelLabel);
+        if (chatPermissionChip != null) chatPermissionChip.setText(permLabel);
+        if (chatModeChip != null) chatModeChip.setText(sendMode.equals("steer") ? "插话" : sendMode.equals("queue") ? "排队" : "自动");
     }
 
     private void loadHistory(boolean showProgress) {
@@ -489,18 +502,28 @@ public final class MainActivity extends Activity {
     private View messageView(JSONObject message) {
         String role = message.optString("role"); LinearLayout box = card();
         if ("user".equals(role)) box.setBackground(round(BUBBLE, 16));
-        String text = message.optString("text"); if (!text.isEmpty()) { TextView body = tv(text, 16, INK); body.setTextIsSelectable(true); box.addView(body); }
+        String text = message.optString("text");
+        Matcher memeMatcher = Pattern.compile("\\[表情:\\s*([^\\]]+)\\]").matcher(text);
+        ArrayList<String> memeDescs = new ArrayList<>(); StringBuilder withoutMemes = new StringBuilder(); int lastEnd = 0;
+        while (memeMatcher.find()) { memeDescs.add(memeMatcher.group(1).trim()); withoutMemes.append(text, lastEnd, memeMatcher.start()); lastEnd = memeMatcher.end(); }
+        if (!memeDescs.isEmpty()) withoutMemes.append(text, lastEnd, text.length());
+        String displayText = !memeDescs.isEmpty() && showMemes ? withoutMemes.toString().trim() : text;
+        if (!displayText.isEmpty()) { TextView body = tv(displayText, 16, INK); body.setTextIsSelectable(true); box.addView(body); }
         String reasoning = message.optString("reasoning"); if (!reasoning.isEmpty() && !"hide".equals(thinkMode)) {
             if ("duration".equals(thinkMode)) box.addView(tv("已思考 " + Math.max(1, reasoning.length() / 20) + " 秒", 12, MUTED));
             else { TextView think = tv(reasoning, 13, MUTED); think.setBackground(round(PAGE, 10)); box.addView(think); }
         }
         JSONArray images = message.optJSONArray("images"); if (images != null) for (int i = 0; i < images.length(); i++) addAttachmentImage(box, images.optString(i));
-        if (showMemes && text.matches(".*\\[表情:.*\\].*")) {
-            String desc = text.replaceAll(".*\\[表情:\\s*([^\\]]+)\\].*", "$1"); ImageView image = new ImageView(this); image.setAdjustViewBounds(true); box.addView(image);
+        if (showMemes) for (String desc : memeDescs) { ImageView image = new ImageView(this); image.setAdjustViewBounds(true); image.setMaxWidth(dp(180)); image.setMaxHeight(dp(180)); box.addView(image);
             loadImage(image, "/api/dsh/meme/image?desc=" + enc(desc));
         }
-        JSONArray tools = message.optJSONArray("tools"); if (tools != null && tools.length() > 0) box.addView(tv("工具调用：" + tools.toString(), 12, MUTED));
+        JSONArray tools = message.optJSONArray("tools"); if (tools != null && tools.length() > 0) box.addView(tv("工具调用：" + toolCallSummary(tools), 12, MUTED));
         box.setOnLongClickListener(v -> { messageMenu(message); return true; }); return box;
+    }
+    private String toolCallSummary(JSONArray tools) {
+        StringBuilder summary = new StringBuilder();
+        for (int i = 0; i < tools.length(); i++) { JSONObject tool = tools.optJSONObject(i); String name = tool == null ? "" : tool.optString("name", tool.optString("tool", "")); if (name.trim().isEmpty()) name = "工具"; if (summary.indexOf(name) >= 0) continue; if (summary.length() > 0) summary.append("、"); summary.append(name); }
+        return summary.length() == 0 ? "工具" : summary.toString();
     }
     private void addAttachmentImage(LinearLayout box, String id) {
         if (id == null || id.isEmpty() || id.startsWith("data:")) return; ImageView image = new ImageView(this); image.setAdjustViewBounds(true); image.setMaxHeight(dp(320)); box.addView(image);
@@ -584,12 +607,15 @@ public final class MainActivity extends Activity {
     private String currentCwd() { synchronized (sessions) { for (JSONObject s : sessions) if (sid.equals(s.optString("id"))) return s.optString("cwd"); } return ""; }
 
     private void loadContext() {
+        final String requestedSid = sid;
         async(() -> new JSONObject(httpGet("/api/dsh/context?sid=" + enc(sid))), result -> {
+            if (!requestedSid.equals(sid)) return;
             modelCatalog = result.optJSONObject("model") == null ? new JSONObject() : result.optJSONObject("model").optJSONObject("catalog");
             JSONObject current = result.optJSONObject("model") == null ? null : result.optJSONObject("model").optJSONObject("current");
             if (current != null) modelLabel = current.optString("model", "模型");
             permissionCatalog = result.optJSONObject("permission") == null ? new JSONObject() : result.optJSONObject("permission").optJSONObject("catalog");
             permLabel = result.optJSONObject("permission") == null ? "权限" : result.optJSONObject("permission").optString("current", "权限");
+            updateChatChips();
         });
     }
     private void showModelPicker() {
@@ -616,10 +642,10 @@ public final class MainActivity extends Activity {
         JSONArray options = permissionCatalog == null ? null : permissionCatalog.optJSONArray("options"); if (options == null || options.length() == 0) { toast("权限目录尚未加载"); return; }
         String[] names = new String[options.length()]; for (int i = 0; i < names.length; i++) { Object item = options.opt(i); names[i] = item instanceof JSONObject ? ((JSONObject)item).optString("name", ((JSONObject)item).optString("id", ((JSONObject)item).optString("value"))) : String.valueOf(item); }
         choices("权限", names, which -> { Object item = options.opt(which); String id = item instanceof JSONObject ? ((JSONObject)item).optString("id", ((JSONObject)item).optString("value")) : String.valueOf(item);
-            postSimple("/api/dsh/permission", json("sid", sid, "preset", id), () -> { permLabel = id; toast("权限已更新"); }); });
+            postSimple("/api/dsh/permission", json("sid", sid, "preset", id), () -> { permLabel = names[which]; updateChatChips(); toast("权限已更新"); }); });
     }
     private void showSteerPicker() {
-        choices("繁忙时发送方式", new String[]{"自动", "插话", "排队"}, which -> { sendMode = new String[]{"auto", "steer", "queue"}[which]; savePrefs(); toast("发送方式已保存"); });
+        choices("繁忙时发送方式", new String[]{"自动", "插话", "排队"}, which -> { sendMode = new String[]{"auto", "steer", "queue"}[which]; savePrefs(); updateChatChips(); toast("发送方式已保存"); });
     }
     private void loadChatStats() { if (chatOpen) async(() -> new JSONObject(httpGet("/api/dsh/stats?sid=" + enc(sid))), result -> lastStats = result); }
     private void loadGeneratedFiles() { if (chatOpen) async(() -> new JSONObject(httpGet("/api/dsh/generated?sid=" + enc(sid))), result -> lastGeneratedFiles = result); }
@@ -647,7 +673,7 @@ public final class MainActivity extends Activity {
         addSection(page, "应用", new String[][]{{"DeepSeek 免费版", "deepseek"}, {"语言", "language"}, {"文件打开方式", "fileRules"}});
         addSection(page, "账号", new String[][]{{"账号管理", "account"}}); addSection(page, "数据", new String[][]{{"数据管理", "data"}});
         addSection(page, "关于", new String[][]{{"检查更新", "update"}, {"服务协议", "agreement"}, {"帮助与反馈", "help"}});
-        page.addView(tv("DSH Remote 1.1.8（versionCode 107）", 12, MUTED));
+        page.addView(tv("DSH Remote " + appVersionLabel(), 12, MUTED));
     }
     private void settingAction(String key) {
         if (key.equals("avatar")) showAvatarMenu(); else if (key.equals("nickname")) showNicknameDialog();
@@ -698,7 +724,7 @@ public final class MainActivity extends Activity {
     }
     private void showAgreementDialog() { showTextDialog("DSH Remote 是独立开源工具，与 DeepSeek 官方无隶属或背书关系。使用本软件产生的操作与后果由用户自行承担。远程控制接口具有完整权限，请仅在可信网络中使用并保护令牌。"); }
     private void showHelpDialog() {
-        String diagnostic = "版本：1.1.0 (99)\n服务器：" + serverBase + "\n连接状态：" + connDot.getTextColors().getDefaultColor() + "\n最近错误：" + prefs.getString("lastError", "无");
+        String diagnostic = "版本：" + appVersionLabel() + "\n服务器：" + serverBase + "\n连接状态：" + connectionStateLabel() + "\n最近错误：" + prefs.getString("lastError", "无");
         new AlertDialog.Builder(this).setTitle("帮助与反馈").setMessage(diagnostic + "\n\n排查：确认 bridge 正在运行、令牌一致、手机与电脑网络可达。")
             .setPositiveButton("复制诊断", (d, w) -> copy(diagnostic)).setNegativeButton("关闭", null).show();
     }
@@ -840,7 +866,7 @@ public final class MainActivity extends Activity {
         });
     }
     private void downloadAndOpen(String root, String path) {
-        async(() -> { byte[] bytes = httpGetBytes("/api/files/raw?root=" + enc(root) + "&path=" + enc(path)); File out = new File(getCacheDir(), new File(path).getName()); try (FileOutputStream stream = new FileOutputStream(out)) { stream.write(bytes); } return out; }, file -> {
+        async(() -> { byte[] bytes = httpGetBytes("/api/files/raw?root=" + enc(root) + "&path=" + enc(path)); File out = new File(getCacheDir(), pathDisplayName(path)); try (FileOutputStream stream = new FileOutputStream(out)) { stream.write(bytes); } return out; }, file -> {
             Uri uri = Uri.parse("content://com.dsh.remote.fileprovider/" + file.getName()); Intent view = new Intent(Intent.ACTION_VIEW); view.setDataAndType(uri, MimeTypeMap.getSingleton().getMimeTypeFromExtension(MimeTypeMap.getFileExtensionFromUrl(file.getName()))); view.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
             try { startActivity(Intent.createChooser(view, "打开文件")); } catch (Exception e) { toast("没有可打开此文件的应用"); }
         });
@@ -972,6 +998,9 @@ public final class MainActivity extends Activity {
         });
     }
     private int localVersionCode() { try { PackageInfo info = getPackageManager().getPackageInfo(getPackageName(), 0); return Build.VERSION.SDK_INT >= 28 ? (int)info.getLongVersionCode() : info.versionCode; } catch (Exception e) { return 0; } }
+    private String appVersionLabel() { try { PackageInfo info = getPackageManager().getPackageInfo(getPackageName(), 0); return info.versionName + " (" + localVersionCode() + ")"; } catch (Exception e) { return "未知"; } }
+    private String connectionStateLabel() { int color = connDot.getCurrentTextColor(); return color == 0xff27a56f ? "已连接" : color == 0xffd05050 ? "未连接" : "检测中"; }
+    private static String pathDisplayName(String path) { if (path == null) return ""; String trimmed = path; while (trimmed.length() > 1 && (trimmed.endsWith("/") || trimmed.endsWith("\\"))) trimmed = trimmed.substring(0, trimmed.length() - 1); int cut = Math.max(trimmed.lastIndexOf('/'), trimmed.lastIndexOf('\\')); return cut >= 0 && cut + 1 < trimmed.length() ? trimmed.substring(cut + 1) : trimmed; }
     private void ensureInstallPermission(Runnable ready) {
         if (Build.VERSION.SDK_INT >= 26 && !getPackageManager().canRequestPackageInstalls()) {
             new AlertDialog.Builder(this).setTitle("需要安装权限").setMessage("请允许 DSH Remote 安装未知应用。").setNegativeButton("取消", null).setPositiveButton("去设置", (d, w) -> startActivity(new Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES, Uri.parse("package:" + getPackageName())))).show();
