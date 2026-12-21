@@ -2,6 +2,46 @@
 
 All notable changes follow Keep a Changelog and Semantic Versioning.
 
+## [1.1.8] - 2026-12-20
+
+### Added
+- Add native-resolution region capture to Android screen casting: zoom and pan request only the visible desktop area at source resolution, support up to 20x zoom, and keep full-desktop and cropped-frame coordinates aligned for large multi-monitor layouts.
+
+## [1.1.7] - 2026-12-20
+
+### Changed
+- Capture Android screen casting at up to 1920 pixels when fitted and native monitor width while zoomed, raise JPEG quality from 82 to 92, and allow source widths up to 7680 pixels for multi-monitor desktops.
+
+### Fixed
+- Preserve the zoom level when screen-casting frames switch between fitted and native resolutions.
+
+## [1.1.6] - 2026-12-20
+
+### Fixed
+- Hide DSH system prompts, runtime context, skill catalogs, time snapshots, and system reminders from conversation history while preserving real user messages and assistant replies.
+- Version the history cache so previously persisted blank cards and internal context cannot reappear after a bridge restart.
+
+## [1.1.5] - 2026-12-20
+
+### Added
+- Add Android screen-casting pinch zoom, panning, double-tap zoom, and zoom/reset controls, with remote click coordinates mapped through the displayed image matrix.
+
+## [1.1.4] - 2026-12-20
+
+### Fixed
+- Use one Android chat scroll container so sending a message and streaming a reply scroll the whole page to the latest content instead of leaving the outer page in the middle.
+- Scroll to the latest HarmonyOS message immediately after sending.
+
+## [1.1.3] - 2026-12-20
+
+### Fixed
+- Filter messages without visible content on Android and HarmonyOS so stale or malformed history entries cannot render as blank cards.
+
+## [1.1.2] - 2026-12-20
+
+### Fixed
+- Ignore DSH permission, sandbox, turn, and other non-message events in history so they no longer appear as blank assistant cards on Android and HarmonyOS.
+
 ## [1.1.1] - 2026-12-19
 
 ### Fixed

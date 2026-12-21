@@ -370,7 +370,7 @@ paths:
       responses: { '200': { $ref: '#/components/responses/Json' } }
   /api/screen.jpg:
     get:
-      parameters: [{ name: monitor, in: query, schema: { type: integer, default: -1 } }, { name: w, in: query, schema: { type: integer, default: 1280 } }]
+      parameters: [{ name: monitor, in: query, schema: { type: integer, default: -1 } }, { name: w, in: query, schema: { type: integer, default: 1280 } }, { name: x, in: query, description: Crop left in virtual desktop coordinates, schema: { type: integer } }, { name: y, in: query, description: Crop top in virtual desktop coordinates, schema: { type: integer } }, { name: crop_w, in: query, description: Crop width in source pixels, schema: { type: integer } }, { name: crop_h, in: query, description: Crop height in source pixels, schema: { type: integer } }]
       responses: { '200': { description: JPEG frame, content: { image/jpeg: { schema: { type: string, format: binary } } } } }
   /api/stt:
     post:

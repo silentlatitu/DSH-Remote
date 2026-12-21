@@ -1,6 +1,6 @@
 # DSH Remote
 
-[简体中文](README.md) · Version 1.1.1 · Apache-2.0
+[简体中文](README.md) · Version 1.1.8 · Apache-2.0
 
 DSH Remote extends local DeepSeek Harness / DSH NEXT and Kimi Code sessions, files, and computer controls to Android and HarmonyOS. The Windows bridge uses only the Python standard library. LAN clients connect to port 8770; remote access uses a cloudflared HTTPS tunnel. Select the `Kimi Code` model group to use that backend for subsequent new sessions; DSH and Kimi sessions appear together.
 
