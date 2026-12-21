@@ -44,7 +44,6 @@ import android.text.InputType;
 import android.text.TextUtils;
 import android.util.Base64;
 import android.view.Gravity;
-import android.view.MotionEvent;
 import android.view.View;
 import android.view.ViewGroup;
 import android.view.Window;
@@ -446,12 +445,12 @@ public final class MainActivity extends Activity {
     private void showChat(String id, String title) {
         if (currentPage != 2) pushNav(); currentPage = 2; sid = id; chatTitle = title; chatOpen = true; closeStream();
         lastStats = null; lastGeneratedFiles = null;
-        LinearLayout page = pageBody(page(title)); LinearLayout chips = new LinearLayout(this);
+        chatScroll = page(title); LinearLayout page = pageBody(chatScroll); LinearLayout chips = new LinearLayout(this);
         TextView model = chip(modelLabel, false); model.setOnClickListener(v -> showModelPicker());
         TextView permission = chip(permLabel, false); permission.setOnClickListener(v -> showPermPicker());
         TextView mode = chip(sendMode.equals("steer") ? "插话" : "排队", false); mode.setOnClickListener(v -> showSteerPicker());
         chips.addView(model); chips.addView(permission); chips.addView(mode); page.addView(chips);
-        chatScroll = new ScrollView(this); chatList = vertical(); chatScroll.addView(chatList); page.addView(chatScroll, new LinearLayout.LayoutParams(-1, 0, 1));
+        chatList = vertical(); page.addView(chatList, new LinearLayout.LayoutParams(-1, -2));
         streamThinkView = tv("", 12, MUTED); streamTextView = tv("", 16, INK); toolStatusView = tv("", 12, BLUE); pendingView = tv("", 12, MUTED);
         page.addView(toolStatusView); page.addView(streamThinkView); page.addView(streamTextView); page.addView(pendingView);
         LinearLayout attach = new LinearLayout(this);
@@ -477,14 +476,20 @@ public final class MainActivity extends Activity {
     private void renderHistory() {
         if (chatList == null) return; chatList.removeAllViews(); int hidden; synchronized (messages) { hidden = Math.max(0, messages.size() - 200);
             if (hidden > 0) chatList.addView(tv("已折叠 " + hidden + " 条更早消息", 12, MUTED));
-            for (JSONObject message : messages.subList(hidden, messages.size())) chatList.addView(messageView(message));
+            for (JSONObject message : messages.subList(hidden, messages.size())) if (hasVisibleContent(message)) chatList.addView(messageView(message));
         }
         chatScroll.post(() -> chatScroll.fullScroll(View.FOCUS_DOWN));
+    }
+    private boolean hasVisibleContent(JSONObject message) {
+        if (!message.optString("text").trim().isEmpty()) return true;
+        if (!"hide".equals(thinkMode) && !message.optString("reasoning").trim().isEmpty()) return true;
+        JSONArray images = message.optJSONArray("images"); if (images != null && images.length() > 0) return true;
+        JSONArray tools = message.optJSONArray("tools"); return tools != null && tools.length() > 0;
     }
     private View messageView(JSONObject message) {
         String role = message.optString("role"); LinearLayout box = card();
         if ("user".equals(role)) box.setBackground(round(BUBBLE, 16));
-        String text = message.optString("text"); TextView body = tv(text, 16, INK); body.setTextIsSelectable(true); box.addView(body);
+        String text = message.optString("text"); if (!text.isEmpty()) { TextView body = tv(text, 16, INK); body.setTextIsSelectable(true); box.addView(body); }
         String reasoning = message.optString("reasoning"); if (!reasoning.isEmpty() && !"hide".equals(thinkMode)) {
             if ("duration".equals(thinkMode)) box.addView(tv("已思考 " + Math.max(1, reasoning.length() / 20) + " 秒", 12, MUTED));
             else { TextView think = tv(reasoning, 13, MUTED); think.setBackground(round(PAGE, 10)); box.addView(think); }
@@ -642,7 +647,7 @@ public final class MainActivity extends Activity {
         addSection(page, "应用", new String[][]{{"DeepSeek 免费版", "deepseek"}, {"语言", "language"}, {"文件打开方式", "fileRules"}});
         addSection(page, "账号", new String[][]{{"账号管理", "account"}}); addSection(page, "数据", new String[][]{{"数据管理", "data"}});
         addSection(page, "关于", new String[][]{{"检查更新", "update"}, {"服务协议", "agreement"}, {"帮助与反馈", "help"}});
-        page.addView(tv("DSH Remote 1.1.0（versionCode 99）", 12, MUTED));
+        page.addView(tv("DSH Remote 1.1.8（versionCode 107）", 12, MUTED));
     }
     private void settingAction(String key) {
         if (key.equals("avatar")) showAvatarMenu(); else if (key.equals("nickname")) showNicknameDialog();
@@ -853,19 +858,32 @@ public final class MainActivity extends Activity {
     }
     private void wakeOnLan() { EditText mac = input("MAC 地址", wolMac); new AlertDialog.Builder(this).setTitle("局域网唤醒").setView(mac).setPositiveButton("唤醒", (d, w) -> postSimple("/api/wol", json("mac", mac.getText().toString()), () -> toast("魔术包已发送"))).setNegativeButton("取消", null).show(); }
     private volatile boolean screenRunning;
+    private volatile float screenZoom = 1f;
     private int screenX, screenY, screenWidth = 1920, screenHeight = 1080;
     private void openScreen() {
-        pushNav(); currentPage = 10; LinearLayout page = pageBody(page("投屏")); ImageView image = new ImageView(this); image.setAdjustViewBounds(true); image.setBackgroundColor(Color.BLACK); page.addView(image, new LinearLayout.LayoutParams(-1, dp(420)));
-        page.addView(tv("轻点：移动并点击；滑动：移动鼠标。下方可发送键盘文本。", 12, MUTED)); EditText keys = input("键盘文本", ""); page.addView(keys); page.addView(button("发送键盘输入", v -> postSimple("/api/keyboard", json("action", "type", "text", keys.getText().toString()), () -> keys.setText(""))));
-        screenRunning = true; image.setOnTouchListener((v, event) -> { if (event.getAction() == MotionEvent.ACTION_UP) {
-            int x = screenX + (int)(event.getX() * screenWidth / Math.max(1, v.getWidth())), y = screenY + (int)(event.getY() * screenHeight / Math.max(1, v.getHeight()));
-            postSimple("/api/mouse", json("action", "click", "x", x, "y", y, "button", "left"), () -> { }); } return true; });
+        pushNav(); currentPage = 10; LinearLayout page = pageBody(page("投屏")); ZoomImageView image = new ZoomImageView(this); image.setBackgroundColor(Color.BLACK); page.addView(image, new LinearLayout.LayoutParams(-1, dp(420)));
+        TextView zoomLevel = tv("100%", 10, MUTED); zoomLevel.setGravity(Gravity.CENTER); zoomLevel.setSingleLine(true); zoomLevel.setPadding(0, 0, 0, 0); image.setOnZoomChangeListener(zoom -> { screenZoom = zoom; zoomLevel.setText(Math.round(zoom * 100) + "%"); });
+        LinearLayout zoomControls = new LinearLayout(this); zoomControls.addView(button("放大", v -> image.zoomBy(1.5f))); zoomControls.addView(button("缩小", v -> image.zoomBy(1f / 1.5f))); zoomControls.addView(button("还原", v -> image.resetZoom())); zoomControls.addView(zoomLevel, new LinearLayout.LayoutParams(0, -1, 1)); page.addView(zoomControls);
+        page.addView(tv("双指缩放，放大后拖动；双击放大或还原。轻点画面可远程点击。", 12, MUTED)); EditText keys = input("键盘文本", ""); page.addView(keys); page.addView(button("发送键盘输入", v -> postSimple("/api/keyboard", json("action", "type", "text", keys.getText().toString()), () -> keys.setText(""))));
+        screenRunning = true; image.setOnImageClickListener((normalizedX, normalizedY) -> {
+            int x = screenX + (int)(normalizedX * screenWidth), y = screenY + (int)(normalizedY * screenHeight);
+            postSimple("/api/mouse", json("action", "click", "x", x, "y", y, "button", "left"), () -> { }); });
         netPool.execute(() -> { int monitor = -1; try { JSONObject displays = new JSONObject(httpGet("/api/screens")); JSONArray rows = displays.optJSONArray("screens");
             if (rows != null && rows.length() > 0) { int left = rows.getJSONObject(0).getInt("x"), top = rows.getJSONObject(0).getInt("y"), right = left, bottom = top;
                 for (int i = 0; i < rows.length(); i++) { JSONObject item = rows.getJSONObject(i); left = Math.min(left, item.getInt("x")); top = Math.min(top, item.getInt("y")); right = Math.max(right, item.getInt("x") + item.getInt("width")); bottom = Math.max(bottom, item.getInt("y") + item.getInt("height")); }
                 screenX = left; screenY = top; screenWidth = right - left; screenHeight = bottom - top; }
         } catch (Exception ignored) { }
-        while (screenRunning && currentPage == 10) { try { byte[] bytes = httpGetBytes("/api/screen.jpg?monitor=" + monitor + "&w=960"); Bitmap frame = BitmapFactory.decodeByteArray(bytes, 0, bytes.length); ui.post(() -> image.setImageBitmap(frame)); Thread.sleep(250); } catch (Exception e) { try { Thread.sleep(1500); } catch (InterruptedException ignored) { return; } } } });
+        ui.post(() -> image.setDesktopSize(screenWidth, screenHeight));
+        while (screenRunning && currentPage == 10) { try { boolean highResolution = screenZoom > 1.05f; int captureWidth; String path = "/api/screen.jpg?monitor=" + monitor;
+            int frameLeft = 0, frameTop = 0, frameWidth = screenWidth, frameHeight = screenHeight;
+            if (highResolution) {
+                float[] bounds = image.getVisibleImageBounds(); int cropX = screenX + (int)(bounds[0] * screenWidth), cropY = screenY + (int)(bounds[1] * screenHeight);
+                int cropWidth = Math.max(1, (int)Math.ceil((bounds[2] - bounds[0]) * screenWidth)), cropHeight = Math.max(1, (int)Math.ceil((bounds[3] - bounds[1]) * screenHeight));
+                frameLeft = cropX - screenX; frameTop = cropY - screenY; frameWidth = cropWidth; frameHeight = cropHeight;
+                captureWidth = cropWidth; path += "&x=" + cropX + "&y=" + cropY + "&crop_w=" + cropWidth + "&crop_h=" + cropHeight;
+            } else captureWidth = Math.min(1920, screenWidth);
+            int regionLeft = frameLeft, regionTop = frameTop, regionWidth = frameWidth, regionHeight = frameHeight;
+            byte[] bytes = httpGetBytes(path + "&w=" + captureWidth); Bitmap frame = BitmapFactory.decodeByteArray(bytes, 0, bytes.length); ui.post(() -> { image.setFrameRegion(regionLeft, regionTop, regionWidth, regionHeight); image.setImageBitmap(frame); }); Thread.sleep(highResolution ? 450 : 250); } catch (Exception e) { try { Thread.sleep(1500); } catch (InterruptedException ignored) { return; } } } });
     }
     private void openTerminal() {
         pushNav(); currentPage = 11; LinearLayout page = pageBody(page("终端")); TextView output = tv("", 12, INK); output.setTypeface(android.graphics.Typeface.MONOSPACE); output.setTextIsSelectable(true); page.addView(output);

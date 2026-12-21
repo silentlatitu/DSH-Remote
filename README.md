@@ -1,6 +1,6 @@
 # DSH Remote
 
-[English](README.en.md) · 版本 1.1.1 · Apache-2.0
+[English](README.en.md) · 版本 1.1.8 · Apache-2.0
 
 DSH Remote 把本机 DeepSeek Harness / DSH NEXT 与 Kimi Code 的会话、文件和电脑控制能力扩展到 Android 与 HarmonyOS。电脑端 bridge 仅使用 Python 标准库，监听 `0.0.0.0:8770`；远程访问通过 cloudflared HTTPS 隧道。模型选择中的 `Kimi Code` 分组用于切换后续新会话的后端，DSH 与 Kimi 会话会合并显示。
 

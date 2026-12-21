@@ -360,12 +360,20 @@ def create(cwd: str = "", agent_preset: str = "") -> dict[str, Any]:
 def _message(item: dict[str, Any], index: int) -> dict[str, Any]:
     event = item.get("event") if isinstance(item.get("event"), dict) else None
     if event is not None:
+        event_type = str(event.get("type", ""))
         data = event.get("data") if isinstance(event.get("data"), dict) else {}
         nested = data.get("message") if isinstance(data.get("message"), dict) else data
         item = dict(nested)
         item.setdefault("seq", event.get("seq", index))
         item.setdefault("createdAt", event.get("time", 0))
-        item.setdefault("role", "user" if str(event.get("type", "")).startswith("user/") else "assistant")
+        if event_type.endswith("/message"):
+            item.setdefault("role", "user" if event_type.startswith("user/") else "assistant")
+        else:
+            item["role"] = ""
+        source = nested.get("source") if isinstance(nested.get("source"), dict) else {}
+        source_kind = str(source.get("kind", ""))
+        if event_type == "system/message" or event_type == "user/message" and source_kind not in {"", "user"}:
+            item["role"] = ""
         item.setdefault("id", data.get("id", ""))
     content = _value(item, "text", "content", "message", default="")
     reasoning = str(_value(item, "reasoning", "thinking", "reasoningContent", default="") or "")
@@ -393,6 +401,8 @@ def _message(item: dict[str, Any], index: int) -> dict[str, Any]:
         content = "".join(parts)
         if reasoning_parts:
             reasoning = "\n".join(reasoning_parts)
+    if event is not None and str(event.get("type", "")) == "user/message" and str(content or "").startswith(("Time sampled while preparing turn ", "<system-reminder>")):
+        item["role"] = ""
     return {
         "role": str(_value(item, "role", "type", default="assistant")).replace("human", "user"),
         "seq": _value(item, "seq", "sequence", "index", default=index),

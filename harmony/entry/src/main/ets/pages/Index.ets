@@ -101,7 +101,8 @@ struct Index {
 
   private async loadHistory(): Promise<void> {
     try {
-      this.messages = await this.api.history(this.sid, 60);
+      this.messages = (await this.api.history(this.sid, 60)).filter((message: Message) =>
+        message.text.trim().length > 0 || message.reasoning.trim().length > 0);
       this.streamText = '';
       this.reasoning = '';
       this.scroller.scrollEdge(Edge.Bottom);
@@ -135,6 +136,7 @@ struct Index {
     this.streamText = '';
     this.reasoning = '';
     this.messages = this.messages.concat([{ role: 'user', seq: Date.now(), messageId: '', text, reasoning: '' }]);
+    this.scroller.scrollEdge(Edge.Bottom);
     try {
       await this.api.send(this.sid, text, `${Date.now()}-${Math.random()}`);
       this.startStream();

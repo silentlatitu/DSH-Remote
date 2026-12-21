@@ -2,8 +2,8 @@
   app: {
     bundleName: 'com.dsh.remote',
     vendor: 'DSH Remote contributors',
-    versionCode: 300100,
-    versionName: '1.1.1',
+    versionCode: 300107,
+    versionName: '1.1.8',
     icon: '$media:app_icon',
     label: '$string:app_name'
   }

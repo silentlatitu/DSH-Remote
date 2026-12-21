@@ -258,7 +258,7 @@ class RpcCache:
     def merge_history(self, sid: str, message: dict[str, Any]) -> None:
         with self.lock:
             for key, (created, value) in list(self.values.items()):
-                if not key.startswith(f"history:{sid}:") or not isinstance(value, dict):
+                if not key.startswith(f"history:v2:{sid}:") or not isinstance(value, dict):
                     continue
                 rows = list(value.get("messages", []))
                 if not any(row.get("requestId") == message.get("requestId") for row in rows):
@@ -380,7 +380,7 @@ def _sessions_cached(limit: int, archived: str) -> Any:
 
 
 def _history_cached(sid: str, limit: int, before: str = "") -> Any:
-    key = f"history:{sid}:{limit}:{before or 'latest'}"
+    key = f"history:v2:{sid}:{limit}:{before or 'latest'}"
     def fetch() -> dict[str, Any]:
         rows, has_more = kimibackend.messages(sid, limit, before) if _is_kimi(sid) else dshapi.messages(sid, limit, before or None)
         if not before:
@@ -407,7 +407,7 @@ def _refresh_sessions_bg() -> None:
 
 
 def _refresh_history_bg(sid: str) -> None:
-    CACHE.invalidate(f"history:{sid}:")
+    CACHE.invalidate(f"history:v2:{sid}:")
 
 
 def _init_rpc_cache() -> None:
@@ -551,7 +551,21 @@ def screens() -> list[dict[str, Any]]:
     return result
 
 
-def screenshot(monitor: int = -1, width: int = 1280) -> bytes:
+def _crop_bounds(x: int, y: int, width: int, height: int, crop_x: int | None, crop_y: int | None,
+                 crop_width: int | None, crop_height: int | None) -> tuple[int, int, int, int]:
+    if crop_x is None and crop_y is None and crop_width is None and crop_height is None:
+        return x, y, width, height
+    if crop_x is None or crop_y is None or crop_width is None or crop_height is None:
+        raise ValueError("Incomplete screen crop")
+    left = max(x, min(int(crop_x), x + width - 1))
+    top = max(y, min(int(crop_y), y + height - 1))
+    crop_width = max(1, min(int(crop_width), x + width - left))
+    crop_height = max(1, min(int(crop_height), y + height - top))
+    return left, top, crop_width, crop_height
+
+
+def screenshot(monitor: int = -1, width: int = 1280, crop_x: int | None = None, crop_y: int | None = None,
+               crop_width: int | None = None, crop_height: int | None = None) -> bytes:
     if os.name != "nt":
         raise RuntimeError("Screenshots require Windows")
     displays = screens()
@@ -563,7 +577,8 @@ def screenshot(monitor: int = -1, width: int = 1280) -> bytes:
         y = ctypes.windll.user32.GetSystemMetrics(77)
         shot_width = ctypes.windll.user32.GetSystemMetrics(78)
         shot_height = ctypes.windll.user32.GetSystemMetrics(79)
-    width = max(160, min(int(width or shot_width), 2560))
+    x, y, shot_width, shot_height = _crop_bounds(x, y, shot_width, shot_height, crop_x, crop_y, crop_width, crop_height)
+    width = max(1, min(int(width or shot_width), shot_width, 7680))
     height = max(1, round(shot_height * width / shot_width))
     if dshstream.native_available():
         target = CENTRAL_TOKEN_DIR / f"native-screen-{uuid.uuid4().hex}.jpg"
@@ -601,7 +616,7 @@ $g2.DrawImage($src,0,0,$OW,$OH)
 $ms = New-Object System.IO.MemoryStream
 $codec = [System.Drawing.Imaging.ImageCodecInfo]::GetImageEncoders() | Where-Object {$_.MimeType -eq 'image/jpeg'}
 $ep = New-Object System.Drawing.Imaging.EncoderParameters 1
-$ep.Param[0] = New-Object System.Drawing.Imaging.EncoderParameter ([System.Drawing.Imaging.Encoder]::Quality),82L
+$ep.Param[0] = New-Object System.Drawing.Imaging.EncoderParameter ([System.Drawing.Imaging.Encoder]::Quality),92L
 $bmp.Save($ms,$codec,$ep)
 [Console]::OpenStandardOutput().Write($ms.ToArray(),0,$ms.Length)
 $g.Dispose();$g2.Dispose();$src.Dispose();$bmp.Dispose();$ms.Dispose()
@@ -1165,7 +1180,8 @@ class Handler(BaseHTTPRequestHandler):
         elif route == "/api/screens":
             self.send_json({"ok": True, "screens": screens()})
         elif route == "/api/screen.jpg":
-            self.send_bytes(screenshot(int(self.q1("monitor", "-1")), int(self.q1("w", "1280"))), "image/jpeg")
+            crop = tuple(int(value) if value else None for value in (self.q1("x"), self.q1("y"), self.q1("crop_w"), self.q1("crop_h")))
+            self.send_bytes(screenshot(int(self.q1("monitor", "-1")), int(self.q1("w", "1280")), *crop), "image/jpeg")
         elif route == "/api/dsh/stream":
             self._stream(self.valid_sid(self.q1("sid")))
         elif route == "/api/dsh/plugins":

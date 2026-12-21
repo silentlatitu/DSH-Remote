@@ -1,6 +1,6 @@
 # DSH Remote handoff
 
-Version: 1.1.1 (Android versionCode 100, HarmonyOS 300100).
+Version: 1.1.8 (Android versionCode 107, HarmonyOS 300107).
 
 ## Layout
 - `bridge/`: Python HTTP service, DSH RPC implementation, and Kimi Web backend (`kimibackend.py`).

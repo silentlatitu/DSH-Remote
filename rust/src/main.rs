@@ -482,7 +482,7 @@ fn capture() -> Result<(), Box<dyn Error>> {
             data3: 0x452D,
             data4: [0x9C, 0xDD, 0x5D, 0xB3, 0x51, 0x05, 0xE7, 0xEB],
         };
-        let quality = 82u32;
+        let quality = 92u32;
         let parameter = EncoderParameter {
             guid: quality_guid,
             values: 1,
