@@ -28,3 +28,10 @@ entry/build/
 .idea/
 .local.properties
 .DS_Store
+bridge-token.txt
+security.json
+audit*.jsonl
+*.tmp
+tmp*/
+.rust-tmp/
+.test-tmp/

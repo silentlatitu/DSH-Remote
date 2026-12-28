@@ -1,0 +1,19 @@
+{
+  "name": "DSH Remote",
+  "short_name": "DSH Remote",
+  "description": "DSH Remote mobile web client — HTTPS tunnel only",
+  "lang": "zh-CN",
+  "start_url": "/m",
+  "scope": "/m",
+  "display": "standalone",
+  "background_color": "#f2f4f8",
+  "theme_color": "#2f6fed",
+  "icons": [
+    {
+      "src": "/m/icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any"
+    }
+  ]
+}

@@ -7,9 +7,11 @@ import http.client
 import json
 import os
 from pathlib import Path
+import queue
 import socket
 import struct
 import subprocess
+import threading
 from typing import Any, Iterator
 import uuid
 
@@ -40,7 +42,6 @@ def _frame(event: dict[str, Any], seq: int) -> dict[str, Any] | None:
         durable = event["event"]
         kind = str(durable.get("type", ""))
         data = durable.get("data") if isinstance(durable.get("data"), dict) else {}
-        seq = durable.get("seq", seq)
     else:
         kind = str(event.get("type") or event.get("kind") or event.get("event") or "")
         data = event.get("data") if isinstance(event.get("data"), dict) else event
@@ -63,7 +64,7 @@ def _frame(event: dict[str, Any], seq: int) -> dict[str, Any] | None:
     elif lowered in {"error", "failed", "failure"}:
         frame = {"type": "error", "error": str(data.get("message") or data.get("error") or kind)}
     if frame is not None:
-        frame["seq"] = event.get("seq", seq)
+        frame["seq"] = seq
     return frame
 
 
@@ -275,9 +276,9 @@ def _follow_websocket(sid: str) -> Iterator[dict[str, Any]]:
         connection.close()
 
 
-def follow(sid: str) -> Iterator[dict[str, Any]]:
+def follow(sid: str, stop: threading.Event | None = None) -> Iterator[dict[str, Any]]:
     if native_available():
-        yield from _follow_native(sid)
+        yield from _follow_native(sid, stop)
         return
     try:
         yield from _follow_websocket(sid)
@@ -295,16 +296,45 @@ def native_available() -> bool:
     return os.environ.get("DSH_NATIVE_DISABLE") != "1" and NATIVE_EXE.is_file()
 
 
-def native_events(sid: str, kind: str, cookie: str, origin: str) -> Iterator[dict[str, Any]]:
+def native_events(sid: str, kind: str, cookie: str, origin: str,
+                  stop: threading.Event | None = None) -> Iterator[dict[str, Any]]:
+    """Yield the native reader's JSON lines until it exits or ``stop`` is set.
+
+    A blocked ``stdout.readline`` cannot observe a stop flag, so the pipe is
+    drained by a helper thread and this generator polls a bounded queue.
+    Bridging the SSE close/shutdown signal into ``stop`` therefore terminates
+    the child promptly instead of waiting for its next output frame.
+    """
+    if stop is not None and stop.is_set():
+        return
     environment = os.environ.copy()
     environment.update({"DSH_NATIVE_KIND": kind, "DSH_NATIVE_SID": sid, "DSH_NATIVE_COOKIE": cookie, "DSH_NATIVE_ORIGIN": origin})
     process = subprocess.Popen([str(NATIVE_EXE), "stream"], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                                text=True, encoding="utf-8", errors="replace", env=environment,
                                creationflags=0x08000000 if os.name == "nt" else 0)
+    lines: queue.Queue[str | None] = queue.Queue()
+
+    def pump() -> None:
+        try:
+            if process.stdout is not None:
+                for line in process.stdout:
+                    lines.put(line)
+        except (OSError, ValueError):
+            pass
+        finally:
+            lines.put(None)
+
+    threading.Thread(target=pump, name=f"native-stream-{sid}", daemon=True).start()
     try:
-        if process.stdout is None:
-            raise dshapi.DshError("Native stream stdout is unavailable")
-        for line in process.stdout:
+        while True:
+            if stop is not None and stop.is_set():
+                break
+            try:
+                line = lines.get(timeout=0.2)
+            except queue.Empty:
+                continue
+            if line is None:
+                break
             try:
                 value = json.loads(line)
             except ValueError:
@@ -318,15 +348,27 @@ def native_events(sid: str, kind: str, cookie: str, origin: str) -> Iterator[dic
                 process.wait(timeout=2)
             except subprocess.TimeoutExpired:
                 process.kill()
+                try:
+                    process.wait(timeout=2)
+                except subprocess.TimeoutExpired:
+                    pass
+        if process.stdout is not None:
+            try:
+                process.stdout.close()
+            except (OSError, ValueError):
+                pass
 
 
-def _follow_native(sid: str) -> Iterator[dict[str, Any]]:
+def _follow_native(sid: str, stop: threading.Event | None = None) -> Iterator[dict[str, Any]]:
     _, port = dshapi.discover_authority()
     seq = 0
-    for message in native_events(sid, "dsh", dshapi._auth_cookie(port), f"http://127.0.0.1:{port}"):
+    for message in native_events(sid, "dsh", dshapi._auth_cookie(port), f"http://127.0.0.1:{port}", stop):
         kind = message.get("type")
         if kind == "error":
-            raise dshapi.DshError(str(message.get("error") or "DSH native stream error"))
+            error = message.get("error")
+            if isinstance(error, dict):
+                raise dshapi.DshError(str(error.get("message") or error.get("error") or "DSH native stream error"), str(error.get("code") or "dsh_busy"))
+            raise dshapi.DshError(str(error or "DSH native stream error"))
         if kind == "end":
             break
         if kind != "item":
@@ -336,3 +378,53 @@ def _follow_native(sid: str) -> Iterator[dict[str, Any]]:
             frame = _frame(event, seq)
             if frame:
                 yield frame
+
+
+def workspace_snapshot(timeout: float = 10.0) -> dict[str, list[str]]:
+    """Read DSH NEXT's workspace baseline (global pinned/archived session ids).
+
+    DSH NEXT has no ``session/pin`` or ``session/archive`` RPC: the state lives
+    on the workspace controller and is only exposed as the first frame of the
+    ``workspace/follow`` stream.  Open it briefly, take the baseline and cancel.
+    """
+    _, port = dshapi.discover_authority()
+    connection = _websocket(port)
+    connection.settimeout(timeout)
+    stream_id = uuid.uuid4().hex
+    try:
+        _send_ws(connection, {
+            "type": "open",
+            "streamId": stream_id,
+            "endpoint": "workspace/follow",
+            "payload": {"args": {}},
+        })
+        while True:
+            received = _recv_ws(connection)
+            if received is None:
+                break
+            try:
+                message = json.loads(received[1].decode("utf-8"))
+            except (ValueError, UnicodeDecodeError):
+                continue
+            if message.get("streamId") != stream_id:
+                continue
+            kind = message.get("type")
+            if kind == "error":
+                detail = message.get("error") if isinstance(message.get("error"), dict) else {}
+                raise dshapi.DshError(str(detail.get("message") or "DSH workspace stream error"))
+            if kind != "item":
+                continue
+            value = message.get("value")
+            if isinstance(value, dict) and value.get("type") == "baseline" and isinstance(value.get("value"), dict):
+                baseline = value["value"]
+                return {
+                    "archived": [str(item) for item in baseline.get("archivedSessionIds") or []],
+                    "pinned": [str(item) for item in baseline.get("pinnedSessionIds") or []],
+                }
+    finally:
+        try:
+            _send_ws(connection, {"type": "cancel", "streamId": stream_id}, 1)
+        except OSError:
+            pass
+        connection.close()
+    raise dshapi.DshError("DSH workspace stream ended before the baseline")

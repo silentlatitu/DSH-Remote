@@ -1,2 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
-<resources><string name="app_name">DSH Remote</string></resources>
+<resources>
+    <string name="app_name">DSH Remote</string>
+    <string name="accessibility_service_label">DSH Remote 手机控制</string>
+    <string name="accessibility_service_description">允许 DSH Remote 在你授权后执行点击、滑动、返回等操作，以便从电脑控制这台手机。</string>
+</resources>

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import csv
+import difflib
 import hashlib
 import io
 import http.client
@@ -310,8 +311,54 @@ def _rows(value: Any, *keys: str) -> list[dict[str, Any]]:
     return []
 
 
+def _attachment_id(part: Any) -> str:
+    if isinstance(part, str):
+        return part
+    if not isinstance(part, dict):
+        return ""
+    att = part.get("attachment")
+    if isinstance(att, dict):
+        value = att.get("attachmentId") or att.get("id") or att.get("sha256") or att.get("path") or ""
+        return str(value)
+    value = part.get("attachmentId") or part.get("id") or part.get("sha256") or part.get("path") or ""
+    return str(value)
+
+
+def _attachment_meta(part: Any) -> dict[str, Any] | None:
+    if isinstance(part, dict):
+        att = part.get("attachment") if isinstance(part.get("attachment"), dict) else part
+        value = att.get("attachmentId") or att.get("id") or att.get("sha256") or ""
+        if value:
+            size = att.get("bytes") or att.get("size") or 0
+            try:
+                size = int(size)
+            except (TypeError, ValueError):
+                size = 0
+            return {
+                "id": str(value),
+                "attachmentId": str(value),
+                "name": str(att.get("name") or att.get("fileName") or ""),
+                "size": size,
+                "mediaType": str(att.get("mediaType") or att.get("mimeType") or ""),
+            }
+    if isinstance(part, str) and part:
+        return {"id": part, "attachmentId": part, "name": "", "size": 0, "mediaType": ""}
+    return None
+
+
+def _workspace_session_sets() -> tuple[set[str], set[str]] | None:
+    """Pinned/archived ids from DSH NEXT's workspace baseline (None when unavailable)."""
+    try:
+        import dshstream
+        snapshot = dshstream.workspace_snapshot()
+    except Exception:
+        return None
+    return set(snapshot.get("archived", [])), set(snapshot.get("pinned", []))
+
+
 def sessions(limit: int = 60) -> list[dict[str, Any]]:
     value = _compat("session/list", {"_request": {}}, {"limit": max(1, min(int(limit), 200))})
+    flags = _workspace_session_sets()
     result = []
     for item in _rows(value, "sessions", "items", "projects"):
         sid = str(_value(item, "id", "sessionId", "session_id", default=""))
@@ -321,7 +368,7 @@ def sessions(limit: int = 60) -> list[dict[str, Any]]:
         selection = projections.get("modelSelection") if isinstance(projections.get("modelSelection"), dict) else {}
         current_model = selection.get("next") or selection.get("lastUsed") or {}
         permissions = projections.get("permissions") if isinstance(projections.get("permissions"), dict) else {}
-        result.append({
+        row = {
             "id": sid,
             "title": str(_value(item, "title", "name", default=projections.get("title", "Untitled"))),
             "cwd": str(_value(item, "cwd", "workingDirectory", "workspace", default=projections.get("workingDirectory", ""))),
@@ -331,7 +378,13 @@ def sessions(limit: int = 60) -> list[dict[str, Any]]:
             "permission": str(_value(item, "permission", "permissionPreset", default=permissions.get("currentValue", ""))),
             "pinned": bool(_value(item, "pinned", "isPinned", default=projections.get("pinned", False))),
             "archived": bool(_value(item, "archived", "isArchived", default=projections.get("archived", False))),
-        })
+        }
+        if flags is not None:
+            # DSH NEXT's session/list carries no pin/archive projection: the
+            # workspace baseline is the authoritative source there.
+            row["archived"] = sid in flags[0]
+            row["pinned"] = sid in flags[1]
+        result.append(row)
     return result[:max(1, min(int(limit), 200))]
 
 
@@ -404,6 +457,18 @@ def _message(item: dict[str, Any], index: int) -> dict[str, Any]:
             reasoning = "\n".join(reasoning_parts)
     if event is not None and str(event.get("type", "")) == "user/message" and str(content or "").startswith(("Time sampled while preparing turn ", "<system-reminder>")):
         item["role"] = ""
+    image_ids: list[str] = []
+    for part in images:
+        value = _attachment_id(part)
+        if value and value not in image_ids:
+            image_ids.append(value)
+    file_rows: list[dict[str, Any]] = []
+    seen_files: set[str] = set()
+    for part in files:
+        meta = _attachment_meta(part)
+        if meta and meta["id"] not in seen_files:
+            seen_files.add(meta["id"])
+            file_rows.append(meta)
     return {
         "role": str(_value(item, "role", "type", default="assistant")).replace("human", "user"),
         "seq": _value(item, "seq", "sequence", "index", default=index),
@@ -411,8 +476,8 @@ def _message(item: dict[str, Any], index: int) -> dict[str, Any]:
         "requestId": str(_value(item.get("source", {}) if isinstance(item.get("source"), dict) else {}, "rpcId", "requestId", default=_value(item, "requestId", default=""))),
         "text": str(content or ""),
         "reasoning": reasoning,
-        "images": images,
-        "files": files,
+        "images": image_ids,
+        "files": file_rows,
         "tools": tools,
         "createdAt": _value(item, "createdAt", "timestamp", default=0),
     }
@@ -482,12 +547,32 @@ def rename(sid: str, title: str) -> Any:
 
 def pin(sid: str, on: bool) -> Any:
     args = {"sessionId": sid, "pinned": on}
-    return _compat("session/pin", {"request": args}, dict(args, sid=sid, on=on))
+    try:
+        return _compat("session/pin", {"request": args}, dict(args, sid=sid, on=on))
+    except DshError as exc:
+        if exc.code != "not_found":
+            raise
+    return _workspace_session_action("workspace/pinSession" if on else "workspace/unpinSession", sid, "pin")
 
 
 def archive(sid: str, on: bool) -> Any:
     args = {"sessionId": sid, "archived": on}
-    return _compat("session/archive", {"request": args}, dict(args, sid=sid, on=on))
+    try:
+        return _compat("session/archive", {"request": args}, dict(args, sid=sid, on=on))
+    except DshError as exc:
+        if exc.code != "not_found":
+            raise
+    return _workspace_session_action("workspace/archiveSession" if on else "workspace/unarchiveSession", sid, "archive")
+
+
+def _workspace_session_action(method: str, sid: str, action: str) -> Any:
+    """DSH NEXT exposes pin/archive on the workspace controller, not session/*."""
+    try:
+        return rpc(method, {"request": {"sessionId": sid}})
+    except DshError as exc:
+        if exc.code != "not_found":
+            raise
+        raise DshError(f"Session {action} is not supported by this DSH version", f"{action}_not_supported") from exc
 
 
 def cancel(sid: str) -> Any:
@@ -568,13 +653,24 @@ def session_stats(sid: str) -> Any:
 
 
 def generated_files(sid: str) -> list[dict[str, Any]]:
-    value = rpc("session/generatedFiles", {"sessionId": sid, "sid": sid})
+    try:
+        value = rpc("session/generatedFiles", {"sessionId": sid, "sid": sid})
+    except DshError as exc:
+        if exc.code != "not_found":
+            raise
+        raise DshError("Generated files are not supported by this DSH version", "generated_not_supported") from exc
     return _rows(value, "files", "items")
 
 
 def trajectory(sid: str, limit: int = 160) -> list[dict[str, Any]]:
-    value = rpc("session/trajectory", {"sessionId": sid, "sid": sid, "limit": limit})
-    return _rows(value, "turns", "items", "events")[-limit:]
+    try:
+        value = rpc("session/trajectory", {"sessionId": sid, "sid": sid, "limit": limit})
+    except DshError as exc:
+        if exc.code != "not_found":
+            raise
+        request = {"address": {"kind": "session", "sessionId": sid}, "maxMessages": limit}
+        value = rpc("session/events", {"request": request})
+    return _rows(value, "turns", "items", "events", "records")[-limit:]
 
 
 def search_sessions(query: str, scan: int = 0) -> list[dict[str, Any]]:
@@ -607,7 +703,12 @@ def plugin_set_bundle(name: str, on: bool) -> Any:
 
 
 def ws_list(sid: str, path: str) -> Any:
-    return rpc("workspace/list", {"sessionId": sid, "sid": sid, "path": path})
+    try:
+        return rpc("workspace/list", {"sessionId": sid, "sid": sid, "path": path})
+    except DshError as exc:
+        if exc.code != "not_found":
+            raise
+        return rpc("workspaceFiles/list", {"workspaceFileScopeId": sid, "path": path or "."})
 
 
 def list_directories(path: str = "") -> dict[str, Any]:
@@ -646,7 +747,13 @@ def list_directories(path: str = "") -> dict[str, Any]:
 
 
 def ws_read(sid: str, path: str) -> Any:
-    return rpc("workspace/read", {"sessionId": sid, "sid": sid, "path": path, "maxBytes": 200000})
+    try:
+        return rpc("workspace/read", {"sessionId": sid, "sid": sid, "path": path, "maxBytes": 200000})
+    except DshError as exc:
+        if exc.code != "not_found":
+            raise
+        return rpc("workspaceFiles/read", {"workspaceFileScopeId": sid, "path": path,
+                                           "range": {"offset": 1, "limit": 5000}})
 
 
 def upload_file(sid: str, name: str, data: bytes) -> Any:
@@ -736,29 +843,37 @@ def _pack_meme_items() -> list[dict[str, Any]]:
     return items
 
 
-def meme_list(query: str = "", limit: int = 50, offset: int = 0) -> list[dict[str, Any]]:
-    items = []
-    needle = query.casefold().strip()
+def _all_meme_items() -> list[dict[str, Any]]:
+    items: list[dict[str, Any]] = []
+    seen: set[str] = set()
     for root in _meme_flat_roots():
         for path in root.rglob("*"):
             if path.suffix.lower() not in {".png", ".jpg", ".jpeg", ".gif", ".webp"}:
                 continue
             desc = path.stem.replace("_", " ").replace("-", " ")
             stat = path.stat()
-            items.append({"desc": desc, "path": str(path), "size": stat.st_size, "mtime": stat.st_mtime})
-    items.extend(_pack_meme_items())
+            item = {"desc": desc, "path": str(path), "size": stat.st_size, "mtime": stat.st_mtime,
+                    "tag": "", "keywords": ""}
+            if item["path"] not in seen:
+                seen.add(item["path"])
+                items.append(item)
+    for item in _pack_meme_items():
+        if item["path"] not in seen:
+            seen.add(item["path"])
+            items.append(item)
+    return items
+
+
+def meme_list(query: str = "", limit: int = 50, offset: int = 0) -> list[dict[str, Any]]:
+    items = _all_meme_items()
+    needle = query.casefold().strip()
     if needle:
         items = [item for item in items if needle in item["desc"].casefold()
                  or needle in str(item["path"]).casefold()
-                 or needle in str(item.get("keywords", "")).casefold()]
+                 or needle in str(item.get("keywords", "")).casefold()
+                 or needle in str(item.get("tag", "")).casefold()]
     items.sort(key=lambda item: (item["desc"].casefold(), item["path"]))
-    unique = []
-    seen_paths = set()
-    for item in items:
-        if item["path"] not in seen_paths:
-            seen_paths.add(item["path"])
-            unique.append(item)
-    return unique[max(0, offset):max(0, offset) + max(1, min(limit, 200))]
+    return items[max(0, offset):max(0, offset) + max(1, min(limit, 200))]
 
 
 def match_meme(desc: str = "", path: str = "") -> Path:
@@ -768,9 +883,31 @@ def match_meme(desc: str = "", path: str = "") -> Path:
             return candidate
         raise DshError("Meme not found", "not_found")
     needle = desc.casefold().strip()
-    for item in meme_list(desc, 200) if needle else []:
-        if needle and (needle == item["desc"].casefold() or needle in item["desc"].casefold()):
-            return Path(item["path"])
+    if not needle:
+        raise DshError("Meme not found", "not_found")
+    best: dict[str, Any] | None = None
+    best_score = 0.0
+    needle_words = set(needle.replace("，", " ").replace(",", " ").split())
+    for item in _all_meme_items():
+        caption = item["desc"].casefold()
+        keywords = str(item.get("keywords", "")).casefold()
+        score = 0.0
+        if needle == caption:
+            score = 1.0
+        elif needle in caption or caption in needle:
+            score = 0.9
+        elif needle in keywords:
+            score = 0.85
+        else:
+            score = difflib.SequenceMatcher(None, needle, caption).ratio()
+            words = set((keywords + " " + caption).replace("，", " ").replace(",", " ").split())
+            if needle_words and words:
+                overlap = len(needle_words & words) / len(needle_words)
+                score = max(score, 0.5 + 0.4 * overlap)
+        if score > best_score:
+            best_score, best = score, item
+    if best and best_score >= 0.42:
+        return Path(best["path"])
     raise DshError("Meme not found", "not_found")
 
 

@@ -1,6 +1,6 @@
 # DSH Remote handoff
 
-Version: 1.1.8 (Android versionCode 107, HarmonyOS 300107).
+Version: 1.2.3 (Android versionCode 118, HarmonyOS 300113).
 
 ## Layout
 - `bridge/`: Python HTTP service, DSH RPC implementation, and Kimi Web backend (`kimibackend.py`).
@@ -12,7 +12,7 @@ Version: 1.1.8 (Android versionCode 107, HarmonyOS 300107).
 - `docs/`: OpenAPI, decisions, and troubleshooting.
 
 ## Runtime data
-The token and persistent RPC cache live under `%LOCALAPPDATA%\DSH-Remote`. `bridge/tunnel_url.txt` contains the temporary public tunnel. Signing material belongs in `dist/release-signing/` locally or CI secrets; it is never a source asset.
+The token and persistent RPC cache live under `%LOCALAPPDATA%\DSH-Remote`. `DSH_DATA_DIR`, `DSH_CACHE_DIR`, and `DSH_LOG_FILE` override runtime data, cache, and log locations for isolated runs. `bridge/tunnel_url.txt` contains the temporary public tunnel. Signing material belongs in `dist/release-signing/` locally or CI secrets; it is never a source asset.
 
 ## Release sequence
 Run tests, increment all version fields, build and verify the APK, update SHA-256 records, create the public ZIP, then verify local and uploaded digests. Publish a new patch release for rollback instead of mutating tags or deleting old releases. `harmony-release.yml` builds and uploads the unsigned HAP on a self-hosted runner labeled `dsh-harmony`; `harmony/build.ps1` automatically discovers the DevEco SDK and performs a clean build.

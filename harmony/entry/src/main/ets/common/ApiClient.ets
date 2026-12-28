@@ -3,6 +3,33 @@ import { http } from '@kit.NetworkKit';
 import { util } from '@kit.ArkTS';
 import { Message, Session, StreamFrame } from './Models';
 
+export interface FeatureBody {
+  backend?: string;
+  cwd?: string;
+  sid?: string;
+  requestId?: string;
+  mode?: string;
+  images?: string[];
+  files?: string[];
+  title?: string;
+  on?: boolean;
+  text?: string;
+  path?: string;
+  name?: string;
+  data?: string;
+  direction?: string;
+  shell?: string;
+  id?: string;
+  cols?: number;
+  rows?: number;
+  app?: string;
+  action?: string;
+  platform?: string;
+  readonly?: boolean;
+  enabled?: boolean;
+  final?: boolean;
+}
+
 interface Envelope {
   ok: boolean;
   error?: string;
@@ -25,6 +52,11 @@ export class ApiClient {
   token: string = '';
 
   private async request(path: string, method: http.RequestMethod, body?: object): Promise<Envelope> {
+    const result = await this.raw(path, method, body);
+    return JSON.parse(result) as Envelope;
+  }
+
+  async raw(path: string, method: http.RequestMethod, body?: object): Promise<string> {
     const client = http.createHttp();
     try {
       const response = await client.request(this.base + path, {
@@ -39,11 +71,32 @@ export class ApiClient {
         expectDataType: http.HttpDataType.STRING,
         extraData: body === undefined ? undefined : JSON.stringify(body)
       });
-      const envelope = JSON.parse(response.result as string) as Envelope;
-      if (response.responseCode >= 400 || !envelope.ok) {
-        throw new Error(envelope.error ?? `HTTP ${response.responseCode}`);
+      if (response.responseCode >= 400) {
+        throw new Error(response.result as string);
       }
-      return envelope;
+      return response.result as string;
+    } finally {
+      client.destroy();
+    }
+  }
+
+  feature(path: string, body?: FeatureBody): Promise<string> {
+    return this.raw(path, body === undefined ? http.RequestMethod.GET : http.RequestMethod.POST, body);
+  }
+
+  async bytes(path: string, body?: FeatureBody): Promise<ArrayBuffer> {
+    const client = http.createHttp();
+    try {
+      const response = await client.request(this.base + path, {
+        method: body === undefined ? http.RequestMethod.GET : http.RequestMethod.POST,
+        header: { 'Content-Type': 'application/json', 'X-Bridge-Token': this.token, 'X-DSH-Client': 'harmony' },
+        connectTimeout: 6000,
+        readTimeout: 65000,
+        expectDataType: http.HttpDataType.ARRAY_BUFFER,
+        extraData: body === undefined ? undefined : JSON.stringify(body)
+      });
+      if (response.responseCode >= 400) throw new Error(`HTTP ${response.responseCode}`);
+      return response.result as ArrayBuffer;
     } finally {
       client.destroy();
     }

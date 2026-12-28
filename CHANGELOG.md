@@ -4,6 +4,70 @@ All notable changes follow Keep a Changelog and Semantic Versioning.
 
 ## [Unreleased]
 
+### Security
+- File APIs (`files/raw`, `files/stat`, `fs/dirs`, transfer downloads) enforce a server-side `DSH_FILE_ROOTS` allowlist that is **default-deny**: when the variable is unset every raw-file route returns 403. `root` is optional and only narrows a requested path. Credential locations (`.ssh`, `.dsh`, `.aws`, `.kube`, `.netrc`, `.git-credentials`, `.npmrc`, `AppData`, ...) are always refused, even inside an allowed root.
+- `/m` static responses send `Content-Security-Policy` (same-origin scripts/styles/connections, `frame-ancestors 'none'`, `base-uri 'none'`, `form-action 'self'`), `X-Frame-Options: DENY`, `Referrer-Policy: no-referrer` and `Cache-Control: no-store`, emitted once by `Handler.send_web()`.
+- Android phone control polling is now opt-in (`phoneControl`, default false) with a Settings toggle; an empty `serverToken` keeps the poller idle instead of requesting `127.0.0.1:8770` every 1.2 s.
+- Phone control queue: pending/dispatched commands expire after 120 s and a dispatched command is redelivered after a 15 s lease; the verification-code cooldown check-and-reserve is atomic.
+- Rust native module: `read_frame` rejects a new data frame while a fragmented message is open and requires control frames to have FIN=1 and payload <= 125 bytes.
+- `requestId` is validated against `[0-9A-Za-z_-]{1,100}` — no path traversal via upload filenames.
+- Rust native module: WebSocket handshake no longer drops frames that arrive in the same read as the HTTP response; reassembled messages capped at 16 MiB.
+- Android: sampled image decoding (inSampleSize), content streams closed, files > 12MB rejected before reading into memory, ANSI terminal rendering, install-receiver cleanup, toast null-safety.
+
+### Fixed
+- Web client: SSE/history race fixed with chat/stream generations and a stream data sequence. A late history response can no longer clear live `streamText`/`streamReason`/`streamTools`; refresh/foreground clear first and start a new generation, and SSE reconnect backfills history.
+- HarmonyOS `scanPair` prefers the `https://` server in the QR (LAN only as fallback) and writes `serverBase`/`serverToken` only after `/api/pair/exchange` succeeds. TOTP is documented as unsupported on Harmony (requests return 401 when enabled) and noted on the Harmony settings page.
+- Native discovery: a general `OSError` in the UDP receive loop backs off 50 ms instead of spinning; `WSAEMSGSIZE` oversized datagrams are still skipped and the bridge keeps answering.
+- Packaging: public ZIP/sync exclusions cover `.rust-tmp`, `.test-tmp`, `security.json`, `audit*.jsonl`, `*.tmp`, `.local.properties` and `.DS_Store` (`.ruff_cache` was already excluded).
+- DSH NEXT: session pin/archive now use the workspace controller RPCs (`workspace/pinSession`/`workspace/unpinSession` and `workspace/archiveSession`/`workspace/unarchiveSession`) and the session list reflects the pinned/archived ids from the workspace baseline. Older DSH keeps using `session/pin`/`session/archive`; when neither exists the API returns a structured `pin_not_supported`/`archive_not_supported` error instead of the raw RPC 404.
+- SSE: closing a stream (or shutting down the bridge) now signals the reader, reaps its native child process (`terminate` then `kill`) and detects a disconnected client within about a second instead of waiting for the next keep-alive write.
+- Auth: the failed-login IP lockout only gates unauthenticated callers, so a request with a valid token (and TOTP when enabled) still succeeds while an IP is locked out.
+
+### Added
+- LAN-only UDP discovery (v2): the phone broadcasts an ephemeral DH public value on port 8771; the bridge answers only same-subnet private sources and seals the announce (host name, private endpoints, physical NIC MAC, one-time pairing token) with the DH shared key. Virtual adapter and public IPs are never advertised. Android gains a "UDP 广播发现局域网设备" action; tunnel responses strip the MAC.
+- Login methods: username/password (PBKDF2-HMAC-SHA256 hash only) and single-use 6-digit verification codes delivered by SMTP email or an SMS webhook; `POST /api/auth/login` issues a revocable device token, `POST /api/auth/logout` destroys it, device tokens are stored only as SHA-256 hashes and login failures are rate limited.
+- One-time pairing tokens: QR pairing payloads now carry a single-use, short-lived token instead of the master token. Clients exchange it via `POST /api/pair/exchange` for a revocable device token (admin-capable, listed in `/api/devices`).
+
+### Changed
+- Android versionCode 118.
+- Audit log rotates to `audit.1.jsonl` instead of being silently truncated.
+- Request latency metrics reset per request rather than per keep-alive connection.
+- Client disconnects no longer dump tracebacks into `bridge.err.log`.
+
+## [1.2.3] - 2026-12-24
+
+### Fixed
+- Normalize DSH image/file attachments so Android and HarmonyOS render images and files in chat history instead of dropping them.
+- Improve meme matching with fuzzy scoring so slightly reworded `[表情: ...]` placeholders still resolve, and show thumbnails in the meme picker.
+- Replace the inaccurate Windows speech recognizer with a local open-source SenseVoice + sherpa-onnx pipeline, and recognize continuous speech as one utterance for better accuracy.
+
+## [1.2.2] - 2026-12-23
+
+### Fixed
+- Android: keep chat auto-follow state independent of content growth. Scroll-to-bottom is decided from the position before each text/image/tool-status update (and before a keyboard resize) and applied only after the next layout pass; fixes the reply area oscillating and leaving the last message or composer off-screen while a long reply streams.
+- Android: guard each SSE stream thread with a generation token so a disconnected old stream can no longer clear `streamOpen` for the new one, and ignore stale posted frames.
+- bridge: normalize SSE frame `seq` to one monotonic connection-local counter. DSH durable events carry session-cursor numbers; mixing them with the assistant-stream counter made the Android client drop later deltas after a tool call, leaving the reply stuck at "正在执行".
+
+## [1.2.1] - 2026-12-23
+
+### Fixed
+- Pin the Android chat composer (attachments, message input, send buttons) outside the message scroll view so it stays visible above the soft keyboard.
+- Auto-scroll the Android chat only while the user is at the bottom, and keep the bottom anchored when the keyboard or asynchronously loaded images change the layout.
+
+## [1.2.0] - 2026-12-22
+
+### Added
+- Add bidirectional clipboard, persistent file-transfer queues, window/app management, and multi-session terminals with ANSI/history/resize.
+- Add casting quality controls, touch/shortcut input, device tokens and TOTP, background notifications, continuous speech, templates, Markdown/diff and PDF export.
+- Add diagnostics, mDNS, Windows autostart/tray, feature centers on Android and HarmonyOS, English controls, and tablet layouts.
+
+## [1.1.10] - 2026-12-22
+
+### Fixed
+- Allow camera apps to create and write QR and avatar photos through the app content provider, so captured images can be decoded.
+
+## [1.1.9] - 2026-12-22
+
 ### Added
 - New-session dialog can choose recent working directories, browse any local folder (including drives), and pick an Agent Preset; manual entry is still available.
 - Show pending image thumbnails and file chips before sending; tap an attachment to remove it before sending.
@@ -13,6 +77,9 @@ All notable changes follow Keep a Changelog and Semantic Versioning.
 - Summarize tool calls in chat history instead of exposing raw JSON arguments.
 - Render `[表情: ...]` messages using installed meme-pack indexes with compact image sizing.
 - Keep chosen new-session values when opening another picker, and show a visible model fallback for sessions without a selected model.
+- Support Python 3.14 keyboard input and deliver remote-terminal output without waiting for a 4096-byte buffer.
+- Adapt workspace files and session trajectories to DSH NEXT 2.0.28-next RPCs, and report unsupported generated-file enumeration explicitly.
+- Fetch fresh cache entries when the monotonic clock is below 120 seconds, and isolate test cache, token, and log paths.
 
 ## [1.1.8] - 2026-12-20
 

@@ -133,6 +133,7 @@ public final class MainActivity extends Activity {
     private JSONObject modelCatalog = new JSONObject(), permissionCatalog = new JSONObject();
     private JSONObject lastStats, lastGeneratedFiles;
     private ScrollView chatScroll;
+    private boolean chatPendingBottom;
     private LinearLayout chatList;
     private TextView streamThinkView, streamTextView, pendingView, toolStatusView;
     private TextView chatModelChip, chatPermissionChip, chatModeChip;
@@ -154,6 +155,8 @@ public final class MainActivity extends Activity {
     private String terminalShell = "cmd";
     private int terminalPos;
     private boolean terminalOpen;
+    int screenMonitor = -1, screenQuality = 92, screenDelay = 250;
+    private String voiceSessionId = "";
 
     interface Task<T> { T run() throws Exception; }
     interface Callback<T> { void accept(T value); }
@@ -176,6 +179,9 @@ public final class MainActivity extends Activity {
         handlePairIntent(getIntent());
         showSessions();
         startConnectionMonitor();
+        // Phone control is opt-in: only poll the bridge when the user enabled
+        // the "手机控制轮询" switch in Settings.
+        if (prefs.getBoolean("phoneControl", false)) PhoneControlPoller.start(this);
     }
 
     private void loadPrefs() {
@@ -262,6 +268,14 @@ public final class MainActivity extends Activity {
     private String enc(String value) {
         try { return URLEncoder.encode(value == null ? "" : value, "UTF-8"); } catch (Exception e) { return ""; }
     }
+    String featureBase() { return serverBase; }
+    String featureToken() { return serverToken; }
+    String featureSid() { return sid; }
+    void pickFeatureUpload() { pick(16, "*/*"); }
+    void setFeatureDraft(String text) { if (chatInput != null) chatInput.setText(text); else toast(text); }
+    void setCasting(int monitor, int quality, int delay) { screenMonitor = monitor; screenQuality = quality; screenDelay = delay; toast("投屏设置已保存"); }
+    void toggleFeatureLanguage() { boolean english = !prefs.getBoolean("english", false); prefs.edit().putBoolean("english", english).apply(); recreate(); }
+    void setTotpSecret(String secret) { prefs.edit().putString("totpSecret", secret).apply(); }
     private void confirm(String title, String message, Runnable yes) {
         new AlertDialog.Builder(this).setTitle(title).setMessage(message).setNegativeButton("取消", null)
             .setPositiveButton("确定", (d, w) -> yes.run()).show();
@@ -282,8 +296,9 @@ public final class MainActivity extends Activity {
     }
 
     private ScrollView page(String title) {
-        headerTitle.setText(title); content.removeAllViews(); ScrollView scroll = new ScrollView(this); scroll.setFillViewport(true);
-        LinearLayout page = vertical(); page.setPadding(dp(10), dp(4), dp(10), dp(24)); scroll.addView(page); content.addView(scroll);
+        FeatureCenter.detach(); headerTitle.setText(title); content.removeAllViews(); ScrollView scroll = new ScrollView(this); scroll.setFillViewport(true);
+        boolean tablet = getResources().getConfiguration().smallestScreenWidthDp >= 600;
+        LinearLayout page = vertical(); page.setPadding(dp(tablet ? 40 : 10), dp(4), dp(tablet ? 40 : 10), dp(24)); scroll.addView(page); content.addView(scroll);
         scroll.setTag(page); return scroll;
     }
     private LinearLayout pageBody(ScrollView scroll) { return (LinearLayout)scroll.getTag(); }
@@ -298,6 +313,7 @@ public final class MainActivity extends Activity {
     private byte[] httpGetBytesAt(String base, String path) throws IOException {
         HttpURLConnection c = (HttpURLConnection)new URL(base + path).openConnection(); c.setConnectTimeout(6000); c.setReadTimeout(15000);
         c.setRequestProperty("X-Bridge-Token", serverToken); c.setRequestProperty("X-DSH-Client", "android");
+        String otp = Totp.now(prefs.getString("totpSecret", "")); if (!otp.isEmpty()) c.setRequestProperty("X-Bridge-OTP", otp);
         int status = c.getResponseCode(); InputStream in = status >= 400 ? c.getErrorStream() : c.getInputStream();
         byte[] bytes = readAll(in); c.disconnect(); if (status >= 400) throw new IOException("HTTP " + status + " " + new String(bytes, StandardCharsets.UTF_8)); return bytes;
     }
@@ -313,7 +329,17 @@ public final class MainActivity extends Activity {
     private String httpPostAtTimeout(String base, String path, JSONObject json, int readMs) throws IOException {
         byte[] payload = json.toString().getBytes(StandardCharsets.UTF_8); HttpURLConnection c = (HttpURLConnection)new URL(base + path).openConnection();
         c.setRequestMethod("POST"); c.setDoOutput(true); c.setConnectTimeout(6000); c.setReadTimeout(readMs); c.setRequestProperty("Content-Type", "application/json");
-        c.setRequestProperty("X-Bridge-Token", serverToken); c.setRequestProperty("X-DSH-Client", "android"); c.setFixedLengthStreamingMode(payload.length);
+        c.setRequestProperty("X-Bridge-Token", serverToken); c.setRequestProperty("X-DSH-Client", "android");
+        String otp = Totp.now(prefs.getString("totpSecret", "")); if (!otp.isEmpty()) c.setRequestProperty("X-Bridge-OTP", otp); c.setFixedLengthStreamingMode(payload.length);
+        try (OutputStream out = c.getOutputStream()) { out.write(payload); }
+        int status = c.getResponseCode(); byte[] bytes = readAll(status >= 400 ? c.getErrorStream() : c.getInputStream()); c.disconnect();
+        if (status >= 400) throw new IOException("HTTP " + status + " " + new String(bytes, StandardCharsets.UTF_8));
+        return new String(bytes, StandardCharsets.UTF_8);
+    }
+    private String httpPostWithToken(String base, String path, JSONObject json, String token, int readMs) throws IOException {
+        byte[] payload = json.toString().getBytes(StandardCharsets.UTF_8); HttpURLConnection c = (HttpURLConnection)new URL(base + path).openConnection();
+        c.setRequestMethod("POST"); c.setDoOutput(true); c.setConnectTimeout(6000); c.setReadTimeout(readMs); c.setRequestProperty("Content-Type", "application/json");
+        c.setRequestProperty("X-Bridge-Token", token); c.setRequestProperty("X-DSH-Client", "android"); c.setFixedLengthStreamingMode(payload.length);
         try (OutputStream out = c.getOutputStream()) { out.write(payload); }
         int status = c.getResponseCode(); byte[] bytes = readAll(status >= 400 ? c.getErrorStream() : c.getInputStream()); c.disconnect();
         if (status >= 400) throw new IOException("HTTP " + status + " " + new String(bytes, StandardCharsets.UTF_8));
@@ -358,8 +384,20 @@ public final class MainActivity extends Activity {
         try { JSONArray rows = new JSONArray(prefs.getString("endpoints", "[]")); for (int i = 0; i < rows.length(); i++) endpoints.add(rows.getJSONObject(i)); } catch (Exception ignored) { }
     }
     private static byte[] readAll(InputStream in) throws IOException {
-        if (in == null) return new byte[0]; ByteArrayOutputStream out = new ByteArrayOutputStream(); byte[] buf = new byte[65536]; int n;
-        while ((n = in.read(buf)) >= 0) out.write(buf, 0, n); return out.toByteArray();
+        if (in == null) return new byte[0];
+        try (InputStream stream = in) {
+            ByteArrayOutputStream out = new ByteArrayOutputStream(); byte[] buf = new byte[65536]; int n;
+            while ((n = stream.read(buf)) >= 0) out.write(buf, 0, n); return out.toByteArray();
+        }
+    }
+    /** Decode an image URI downsampled to at most maxSide pixels on the long edge. */
+    private Bitmap decodeSampled(Uri uri, int maxSide) throws IOException {
+        BitmapFactory.Options bounds = new BitmapFactory.Options(); bounds.inJustDecodeBounds = true;
+        try (InputStream in = getContentResolver().openInputStream(uri)) { if (in == null) throw new IOException("图片无效"); BitmapFactory.decodeStream(in, null, bounds); }
+        int sample = 1; int longest = Math.max(bounds.outWidth, bounds.outHeight);
+        while (sample < 16 && longest / sample > maxSide) sample *= 2;
+        BitmapFactory.Options options = new BitmapFactory.Options(); options.inSampleSize = sample;
+        try (InputStream in = getContentResolver().openInputStream(uri)) { if (in == null) throw new IOException("图片无效"); Bitmap bitmap = BitmapFactory.decodeStream(in, null, options); if (bitmap == null) throw new IOException("图片无效"); return bitmap; }
     }
     private <T> void async(Task<T> task, Callback<T> success) {
         async(task, success, error -> toast(error));
@@ -506,17 +544,33 @@ public final class MainActivity extends Activity {
         chips.addView(chatModelChip); chips.addView(chatPermissionChip); chips.addView(chatModeChip); content.addView(chips);
         updateChatChips();
         chatScroll = new ScrollView(this); chatScroll.setFillViewport(true);
+        chatScroll.getViewTreeObserver().addOnGlobalLayoutListener(() -> {
+            if (chatScroll != null && chatPendingBottom) {
+                chatPendingBottom = false;
+                chatScroll.scrollTo(0, Math.max(0, chatScroll.getChildAt(0).getHeight() - chatScroll.getHeight()));
+            }
+        });
+        chatScroll.setOnTouchListener((v, ev) -> { if (ev.getActionMasked() == android.view.MotionEvent.ACTION_DOWN) chatPendingBottom = false; return false; });
+        chatScroll.addOnLayoutChangeListener((v, left, top, right, bottom, oldLeft, oldTop, oldRight, oldBottom) -> {
+            int oldHeight = oldBottom - oldTop, newHeight = bottom - top;
+            if (newHeight != oldHeight && chatScroll.getChildCount() > 0) {
+                boolean wasBottom = chatScroll.getScrollY() + oldHeight >= chatScroll.getChildAt(0).getHeight() - dp(24);
+                if (wasBottom) scrollChatBottom();
+            }
+        });
         LinearLayout page = vertical(); page.setPadding(dp(10), dp(4), dp(10), dp(24)); chatScroll.addView(page); chatScroll.setTag(page);
         content.addView(chatScroll, new LinearLayout.LayoutParams(-1, 0, 1));
         chatList = vertical(); page.addView(chatList, new LinearLayout.LayoutParams(-1, -2));
         streamThinkView = tv("", 12, MUTED); streamTextView = tv("", 16, INK); toolStatusView = tv("", 12, BLUE); pendingView = tv("", 12, MUTED);
         page.addView(toolStatusView); page.addView(streamThinkView); page.addView(streamTextView); page.addView(pendingView);
-        pendingPreviewBox = vertical(); page.addView(pendingPreviewBox);
+        LinearLayout composer = vertical(); composer.setPadding(dp(10), dp(2), dp(10), dp(8));
+        pendingPreviewBox = vertical(); composer.addView(pendingPreviewBox);
         LinearLayout attach = new LinearLayout(this);
         String[] labels = {"图片", "文件", "表情", "语音"}; for (String label : labels) { TextView b = chip(label, false); b.setOnClickListener(v -> chatAttachment(label)); attach.addView(b); }
-        page.addView(attach); chatInput = input("发送消息…", ""); chatInput.setMinLines(2); chatInput.setMaxLines(6); page.addView(chatInput);
+        composer.addView(attach); chatInput = input("发送消息…", ""); chatInput.setMinLines(2); chatInput.setMaxLines(6); composer.addView(chatInput);
         LinearLayout send = new LinearLayout(this); send.addView(button("发送", v -> sendMessage())); send.addView(button("取消生成", v -> postSimple("/api/dsh/cancel", json("sid", sid), () -> toast("已取消"))));
-        send.addView(button("更多", v -> chatMenu())); page.addView(send);
+        send.addView(button("更多", v -> chatMenu())); composer.addView(send);
+        content.addView(composer);
         renderPendingAttachments();
         messages.clear(); streamBuf.setLength(0); reasonBuf.setLength(0); lastStreamSeq = 0; loadHistory(true); loadContext(); startStream();
         ui.postDelayed(this::loadChatStats, 300); ui.postDelayed(this::loadGeneratedFiles, 600);
@@ -539,16 +593,31 @@ public final class MainActivity extends Activity {
         }, error -> { historyLoading = false; if (showProgress) pendingView.setText("历史加载失败"); toast(error); });
     }
     private void renderHistory() {
-        if (chatList == null) return; chatList.removeAllViews(); int hidden; synchronized (messages) { hidden = Math.max(0, messages.size() - 200);
+        if (chatList == null) return; boolean atBottom = chatAtBottom(); chatList.removeAllViews(); int hidden; synchronized (messages) { hidden = Math.max(0, messages.size() - 200);
             if (hidden > 0) chatList.addView(tv("已折叠 " + hidden + " 条更早消息", 12, MUTED));
             for (JSONObject message : messages.subList(hidden, messages.size())) if (hasVisibleContent(message)) chatList.addView(messageView(message));
         }
-        chatScroll.post(() -> chatScroll.fullScroll(View.FOCUS_DOWN));
+        if (atBottom) scrollChatBottom();
+    }
+    private boolean chatAtBottom() {
+        if (chatScroll == null || chatScroll.getChildCount() == 0) return true;
+        View child = chatScroll.getChildAt(0);
+        return chatScroll.getScrollY() + chatScroll.getHeight() >= child.getHeight() - dp(24);
+    }
+    private void scrollChatBottom() {
+        if (chatScroll == null) return;
+        chatPendingBottom = true;
+    }
+    private void setAndFollow(TextView view, String text) {
+        boolean atBottom = chatAtBottom();
+        view.setText(text);
+        if (atBottom) scrollChatBottom();
     }
     private boolean hasVisibleContent(JSONObject message) {
         if (!message.optString("text").trim().isEmpty()) return true;
         if (!"hide".equals(thinkMode) && !message.optString("reasoning").trim().isEmpty()) return true;
         JSONArray images = message.optJSONArray("images"); if (images != null && images.length() > 0) return true;
+        JSONArray files = message.optJSONArray("files"); if (files != null && files.length() > 0) return true;
         JSONArray tools = message.optJSONArray("tools"); return tools != null && tools.length() > 0;
     }
     private View messageView(JSONObject message) {
@@ -565,11 +634,12 @@ public final class MainActivity extends Activity {
             if ("duration".equals(thinkMode)) box.addView(tv("已思考 " + Math.max(1, reasoning.length() / 20) + " 秒", 12, MUTED));
             else { TextView think = tv(reasoning, 13, MUTED); think.setBackground(round(PAGE, 10)); box.addView(think); }
         }
-        JSONArray images = message.optJSONArray("images"); if (images != null) for (int i = 0; i < images.length(); i++) addAttachmentImage(box, images.optString(i));
+        JSONArray images = message.optJSONArray("images"); if (images != null) for (int i = 0; i < images.length(); i++) addAttachmentImage(box, imageId(images.opt(i)));
         if (showMemes) for (String desc : memeDescs) { ImageView image = new ImageView(this); image.setAdjustViewBounds(true); image.setMaxWidth(dp(180)); image.setMaxHeight(dp(180)); box.addView(image);
             loadImage(image, "/api/dsh/meme/image?desc=" + enc(desc));
         }
         JSONArray tools = message.optJSONArray("tools"); if (tools != null && tools.length() > 0) box.addView(tv("工具调用：" + toolCallSummary(tools), 12, MUTED));
+        JSONArray files = message.optJSONArray("files"); if (files != null) for (int i = 0; i < files.length(); i++) addFileAttachment(box, files.optJSONObject(i));
         box.setOnLongClickListener(v -> { messageMenu(message); return true; }); return box;
     }
     private String toolCallSummary(JSONArray tools) {
@@ -581,10 +651,50 @@ public final class MainActivity extends Activity {
         if (id == null || id.isEmpty() || id.startsWith("data:")) return; ImageView image = new ImageView(this); image.setAdjustViewBounds(true); image.setMaxHeight(dp(320)); box.addView(image);
         loadImage(image, "/api/dsh/attachment?id=" + enc(id));
     }
+    private String imageId(Object value) {
+        if (value == null) return "";
+        if (value instanceof String) return (String)value;
+        if (value instanceof JSONObject) {
+            JSONObject object = (JSONObject)value;
+            JSONObject attachment = object.optJSONObject("attachment");
+            if (attachment != null) return attachment.optString("attachmentId", attachment.optString("id", ""));
+            return object.optString("attachmentId", object.optString("id", ""));
+        }
+        return "";
+    }
+    private void addFileAttachment(LinearLayout box, JSONObject file) {
+        if (file == null) return;
+        String id = file.optString("id", file.optString("attachmentId", ""));
+        String name = file.optString("name", "文件");
+        long size = file.optLong("size", 0);
+        String label = "附件 " + name + (size > 0 ? "  (" + formatSize(size) + ")" : "");
+        TextView row = tv(label, 14, BLUE); row.setPadding(dp(8), dp(8), dp(8), dp(8)); row.setBackground(round(PAGE, 10));
+        if (!id.isEmpty()) row.setOnClickListener(v -> openAttachment(id, name));
+        box.addView(row);
+    }
+    private String formatSize(long bytes) {
+        if (bytes < 1024) return bytes + " B";
+        if (bytes < 1024 * 1024) return String.format(Locale.ROOT, "%.1f KB", bytes / 1024.0);
+        return String.format(Locale.ROOT, "%.1f MB", bytes / (1024.0 * 1024.0));
+    }
+    private void openAttachment(String id, String name) {
+        if (id == null || id.isEmpty()) { toast("附件不可用"); return; }
+        async(() -> {
+            byte[] bytes = httpGetBytes("/api/dsh/attachment?id=" + enc(id));
+            String safe = pathDisplayName(name); if (safe.isEmpty()) safe = "attachment.bin";
+            File out = new File(getCacheDir(), safe); try (FileOutputStream stream = new FileOutputStream(out)) { stream.write(bytes); } return out;
+        }, file -> {
+            Uri uri = Uri.parse("content://com.dsh.remote.fileprovider/" + file.getName());
+            Intent view = new Intent(Intent.ACTION_VIEW);
+            view.setDataAndType(uri, MimeTypeMap.getSingleton().getMimeTypeFromExtension(MimeTypeMap.getFileExtensionFromUrl(file.getName())));
+            view.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+            try { startActivity(Intent.createChooser(view, "打开文件")); } catch (Exception e) { toast("没有可打开此文件的应用"); }
+        });
+    }
     private void loadImage(ImageView target, String path) {
         synchronized (imgLoading) { if (!imgLoading.add(path)) return; }
         imgPool.execute(() -> { try { byte[] bytes = httpGetBytes(path); Bitmap bitmap = BitmapFactory.decodeByteArray(bytes, 0, bytes.length);
-                ui.post(() -> { target.setImageBitmap(bitmap); synchronized (imgLoading) { imgLoading.remove(path); } });
+                ui.post(() -> { boolean atBottom = chatAtBottom(); target.setImageBitmap(bitmap); synchronized (imgLoading) { imgLoading.remove(path); } if (atBottom) scrollChatBottom(); });
             } catch (Exception e) { synchronized (imgLoading) { imgLoading.remove(path); } }
         });
     }
@@ -644,41 +754,47 @@ public final class MainActivity extends Activity {
         String requestId = data.optString("requestId"); pendingImages = new JSONArray(); pendingFiles = new JSONArray(); chatInput.setText("");
         renderPendingAttachments();
         synchronized (messages) { messages.add(json("role", "user", "text", text, "messageId", requestId, "seq", System.currentTimeMillis())); }
-        renderHistory(); pendingView.setText("排队中…"); streamBuf.setLength(0); reasonBuf.setLength(0); streamTextView.setText("");
-        async(() -> new JSONObject(httpPostTimeout("/api/dsh/send", data, 60000)), result -> { if (result.optBoolean("ok")) { pendingView.setText(result.optString("mode").equals("steer") ? "插话已接受" : "排队已接受"); startStream(); } else toast(result.optString("error")); });
+        renderHistory(); scrollChatBottom(); pendingView.setText("排队中…"); streamBuf.setLength(0); reasonBuf.setLength(0); streamTextView.setText("");
+        async(() -> new JSONObject(httpPostTimeout("/api/dsh/send", data, 60000)), result -> { if (result.optBoolean("ok")) { setAndFollow(pendingView, result.optString("mode").equals("steer") ? "插话已接受" : "排队已接受"); startStream(); } else toast(result.optString("error")); });
     }
+    private int streamGeneration;
     private void startStream() {
         if (sid.isEmpty()) return; closeStream(); lastStreamSeq = 0; final String requestedSid = sid; streamStartedAt = System.currentTimeMillis();
+        final int generation = ++streamGeneration;
         streamThread = new Thread(() -> { try {
             if (!probeBase(serverBase)) resolveEndpoint("");
             HttpURLConnection c = (HttpURLConnection)new URL(serverBase + "/api/dsh/stream?sid=" + enc(requestedSid)).openConnection(); streamConn = c;
             c.setConnectTimeout(8000); c.setReadTimeout(90000); c.setRequestProperty("X-Bridge-Token", serverToken); c.setRequestProperty("Accept", "text/event-stream");
+            String otp = Totp.now(prefs.getString("totpSecret", "")); if (!otp.isEmpty()) c.setRequestProperty("X-Bridge-OTP", otp);
             streamOpen = true; autoTicks = 0; BufferedReader reader = new BufferedReader(new InputStreamReader(c.getInputStream(), StandardCharsets.UTF_8)); String line;
-            while (streamOpen && requestedSid.equals(sid) && (line = reader.readLine()) != null) {
-                if (!line.startsWith("data:")) continue; try { JSONObject frame = new JSONObject(line.substring(5).trim()); ui.post(() -> onStreamFrame(frame)); } catch (JSONException ignored) { }
+            while (streamOpen && generation == streamGeneration && requestedSid.equals(sid) && (line = reader.readLine()) != null) {
+                if (!line.startsWith("data:")) continue; try { JSONObject frame = new JSONObject(line.substring(5).trim()); ui.post(() -> { if (generation == streamGeneration) onStreamFrame(frame); }); } catch (JSONException ignored) { }
             }
             c.disconnect();
-        } catch (Exception ignored) { } finally { streamOpen = false; streamConn = null; if (requestedSid.equals(sid) && chatOpen) startAutoRefresh(); }
+        } catch (Exception ignored) { }
+        finally {
+            if (generation == streamGeneration) { streamOpen = false; streamConn = null; if (requestedSid.equals(sid) && chatOpen) startAutoRefresh(); } }
         }, "dsh-sse"); streamThread.start();
     }
-    private void closeStream() { streamOpen = false; HttpURLConnection c = streamConn; if (c != null) c.disconnect(); streamConn = null; }
+    private void closeStream() { streamOpen = false; streamGeneration++; HttpURLConnection c = streamConn; if (c != null) c.disconnect(); streamConn = null; }
     private void onStreamFrame(JSONObject frame) {
         int seq = frame.optInt("seq", ++lastStreamSeq); if (seq <= lastStreamSeq && frame.has("seq")) return; lastStreamSeq = seq;
         String type = frame.optString("type");
         if (type.equals("delta")) streamBuf.append(frame.optString("text"));
         else if (type.equals("reasoning")) reasonBuf.append(frame.optString("text"));
-        else if (type.equals("tool/call") || type.equals("tool/result")) { toolStatusView.setText((type.equals("tool/call") ? "正在执行 " : "工具完成 ") + frame.optJSONObject("data")); }
-        else if (type.equals("turn/end")) { toolStatusView.setText(""); loadHistory(false); }
-        else if (type.equals("state")) pendingView.setText(frame.toString());
-        else if (type.equals("error")) pendingView.setText(frame.optString("error"));
+        else if (type.equals("tool/call") || type.equals("tool/result")) { setAndFollow(toolStatusView, (type.equals("tool/call") ? "正在执行 " : "工具完成 ") + frame.optJSONObject("data")); }
+        else if (type.equals("turn/end")) { setAndFollow(toolStatusView, ""); loadHistory(false); }
+        else if (type.equals("state")) setAndFollow(pendingView, frame.toString());
+        else if (type.equals("error")) setAndFollow(pendingView, frame.optString("error"));
         scheduleStreamSync();
     }
     private boolean streamSyncScheduled;
     private void scheduleStreamSync() {
         if (streamSyncScheduled) return; streamSyncScheduled = true; ui.postDelayed(() -> { streamSyncScheduled = false;
+            boolean atBottom = chatAtBottom();
             streamTextView.setText(streamBuf.toString());
             streamThinkView.setText(thinkMode.equals("hide") ? "" : thinkMode.equals("duration") && streamStartedAt > 0 ? "思考中… " + (System.currentTimeMillis() - streamStartedAt) / 1000 + " 秒" : reasonBuf.toString());
-            chatScroll.post(() -> chatScroll.fullScroll(View.FOCUS_DOWN));
+            if (atBottom) scrollChatBottom();
         }, 80);
     }
     private void startAutoRefresh() {
@@ -746,17 +862,25 @@ public final class MainActivity extends Activity {
             try { byte[] bytes = Base64.decode(avatarData, Base64.DEFAULT); ImageView avatar = new ImageView(this); avatar.setImageBitmap(BitmapFactory.decodeByteArray(bytes, 0, bytes.length)); avatar.setAdjustViewBounds(true); avatar.setMaxHeight(dp(72)); avatar.setMaxWidth(dp(72)); box.addView(avatar); }
             catch (Exception ignored) { box.addView(tv("DSH", 28, BLUE)); }
         } else { TextView avatar = tv("DSH", 28, BLUE); avatar.setGravity(Gravity.CENTER); box.addView(avatar); }
-        box.addView(tv(prefs.getString("nickname", "DSH 用户"), 20, INK)); box.addView(row("会话列表", v -> { dialog.dismiss(); showSessions(); }));
-        box.addView(row("远程控制", v -> { dialog.dismiss(); openRemoteControl(); })); box.addView(row("连接设置", v -> { dialog.dismiss(); openConnection(); }));
-        box.addView(row("设置", v -> { dialog.dismiss(); openSettings(); })); box.addView(row("帮助与反馈", v -> { dialog.dismiss(); showHelpDialog(); }));
+        boolean english = prefs.getBoolean("english", false);
+        box.addView(tv(prefs.getString("nickname", "DSH 用户"), 20, INK)); box.addView(row(english ? "Sessions" : "会话列表", v -> { dialog.dismiss(); showSessions(); }));
+        box.addView(row(english ? "Feature center" : "功能中心", v -> { dialog.dismiss(); openFeatureCenter(); }));
+        box.addView(row(english ? "Remote control" : "远程控制", v -> { dialog.dismiss(); openRemoteControl(); })); box.addView(row(english ? "Connection" : "连接设置", v -> { dialog.dismiss(); openConnection(); }));
+        box.addView(row(english ? "Settings" : "设置", v -> { dialog.dismiss(); openSettings(); })); box.addView(row(english ? "Help" : "帮助与反馈", v -> { dialog.dismiss(); showHelpDialog(); }));
         dialog.setContentView(box); dialog.show(); Window window = dialog.getWindow(); if (window != null) { window.setLayout(dp(300), -1); window.setGravity(Gravity.START | Gravity.TOP); window.setBackgroundDrawable(round(PAGE, 0)); }
+    }
+    private void openFeatureCenter() {
+        pushNav(); currentPage = 14;
+        FeatureCenter.show(this, pageBody(page(prefs.getBoolean("english", false) ? "Feature center" : "功能中心")));
     }
     private void openSettings() {
         if (currentPage != 3) pushNav(); currentPage = 3; LinearLayout page = pageBody(page("设置"));
         addSection(page, "个人资料", new String[][]{{"头像", "avatar"}, {"昵称", "nickname"}});
         addSection(page, "界面", new String[][]{{"界面风格", "theme"}, {"主题色", "accent"}, {"应用图标", "icon"}, {"字体大小", "font"}});
         addSection(page, "聊天", new String[][]{{"繁忙时发送方式", "steer"}, {"显示表情包图片", "memes"}, {"思考过程", "think"}, {"朗读音色", "tts"}});
-        addSection(page, "连接", new String[][]{{"连接设置", "connection"}, {"测试连接", "test"}});
+        boolean phoneControl = prefs.getBoolean("phoneControl", false);
+        addSection(page, "连接", new String[][]{{"连接设置", "connection"}, {"测试连接", "test"},
+            {phoneControl ? "手机控制轮询：已开启" : "手机控制轮询：已关闭", "phoneControl"}});
         addSection(page, "娱乐", new String[][]{{"音乐 / 购物 / 游戏 / 插件", "fun"}});
         addSection(page, "会话", new String[][]{{"会话统计", "stats"}, {"生成的文件", "generated"}, {"会话轨迹", "trajectory"}, {"显示已归档会话", "archived"}});
         addSection(page, "应用", new String[][]{{"DeepSeek 免费版", "deepseek"}, {"语言", "language"}, {"文件打开方式", "fileRules"}});
@@ -771,6 +895,13 @@ public final class MainActivity extends Activity {
         else if (key.equals("think")) showThinkModePicker(); else if (key.equals("tts")) openTtsSettings(); else if (key.equals("connection")) openConnection(); else if (key.equals("test")) testConnection();
         else if (key.equals("fun")) openFun(); else if (key.equals("stats")) openStats(); else if (key.equals("generated")) openGeneratedFiles(); else if (key.equals("trajectory")) openTrajectory();
         else if (key.equals("archived")) { showArchived = !showArchived; savePrefs(); toast(showArchived ? "显示归档" : "隐藏归档"); }
+        else if (key.equals("phoneControl")) {
+            boolean enabled = !prefs.getBoolean("phoneControl", false);
+            prefs.edit().putBoolean("phoneControl", enabled).apply();
+            if (enabled) { PhoneControlPoller.start(this); toast("手机控制轮询已开启（需开启无障碍服务）"); }
+            else { PhoneControlPoller.stop(); toast("手机控制轮询已关闭"); }
+            openSettings();
+        }
         else if (key.equals("deepseek")) openDeepSeek(); else if (key.equals("language")) showLanguageDialog(); else if (key.equals("fileRules")) showFileRulesMenu();
         else if (key.equals("account")) showAccountDialog(); else if (key.equals("data")) showDataDialog(); else if (key.equals("update")) checkUpdate(true);
         else if (key.equals("agreement")) showAgreementDialog(); else if (key.equals("help")) showHelpDialog();
@@ -796,7 +927,7 @@ public final class MainActivity extends Activity {
         EditText e = input("昵称", prefs.getString("nickname", "DSH 用户")); new AlertDialog.Builder(this).setTitle("昵称").setView(e).setNegativeButton("取消", null)
             .setPositiveButton("保存", (d, w) -> prefs.edit().putString("nickname", e.getText().toString()).apply()).show();
     }
-    private void showLanguageDialog() { new AlertDialog.Builder(this).setTitle("语言").setMessage("当前界面语言为简体中文。").setPositiveButton("确定", null).show(); }
+    private void showLanguageDialog() { choices("语言 / Language", new String[]{"简体中文", "English"}, which -> { prefs.edit().putBoolean("english", which == 1).apply(); recreate(); }); }
     private void showFileRulesMenu() {
         EditText e = input("扩展名，例如 pdf", ""); choices("默认文件打开方式", new String[]{"内置查看", "系统选择", "指定应用"}, which -> {
             String mode = new String[]{"builtin", "system", "app"}[which]; if (which < 2) new AlertDialog.Builder(this).setTitle("文件规则").setView(e).setPositiveButton("保存", (d, w) -> prefs.edit().putString("fileRule_" + e.getText().toString().toLowerCase(), mode).apply()).show();
@@ -823,7 +954,7 @@ public final class MainActivity extends Activity {
         pushNav(); currentPage = 4; LinearLayout page = pageBody(page("连接设置")); EditText server = input("服务器地址", serverBase); EditText remote = input("远程 HTTPS 地址（可选）", remoteUrl); EditText token = input("令牌", serverToken);
         page.addView(server); page.addView(remote); page.addView(token); page.addView(row("连接方式：" + connMode, v -> choices("连接方式", new String[]{"自动", "局域网", "远程"}, which -> { connMode = new String[]{"auto", "lan", "remote"}[which]; savePrefs(); openConnection(); })));
         page.addView(button("测试连接", v -> { serverBase = server.getText().toString().trim().replaceAll("/$", ""); remoteUrl = remote.getText().toString().trim().replaceAll("/$", ""); serverToken = token.getText().toString().trim(); testConnection(); }));
-        page.addView(button("扫码连接", v -> scanQr())); page.addView(button("NFC 一贴连接", v -> { if (nfc == null) { toast("此设备不支持 NFC"); } else { nfcWrite = false; new AlertDialog.Builder(this).setTitle("NFC 一贴连接").setMessage("请将已有配对标签贴近手机背面，读取成功后会自动测试连接。").setNegativeButton("取消", null).show(); } }));
+        page.addView(button("扫码连接", v -> scanQr())); page.addView(button("UDP 广播发现局域网设备", v -> discoverLan())); page.addView(button("NFC 一贴连接", v -> { if (nfc == null) { toast("此设备不支持 NFC"); } else { nfcWrite = false; new AlertDialog.Builder(this).setTitle("NFC 一贴连接").setMessage("请将已有配对标签贴近手机背面，读取成功后会自动测试连接。").setNegativeButton("取消", null).show(); } }));
         page.addView(button("写入 NFC 配对标签", v -> writeNfcTag())); page.addView(button("保存", v -> {
             serverBase = server.getText().toString().trim().replaceAll("/$", ""); remoteUrl = remote.getText().toString().trim().replaceAll("/$", ""); serverToken = token.getText().toString().trim(); savePrefs(); resolveEndpoint(""); showSessions();
         }));
@@ -833,11 +964,40 @@ public final class MainActivity extends Activity {
     }
     private void handlePairPayload(String payload) {
         try {
-            JSONObject pair = new JSONObject(payload); if (!"dsh-remote-pair".equals(pair.optString("type"))) throw new JSONException("type"); serverToken = pair.getString("token");
+            JSONObject pair = new JSONObject(payload); if (!"dsh-remote-pair".equals(pair.optString("type"))) throw new JSONException("type");
+            String token = pair.getString("token");
             JSONArray servers = pair.getJSONArray("servers"); remoteUrl = ""; serverBase = "";
             for (int i = 0; i < servers.length(); i++) { String url = servers.getString(i).replaceAll("/$", ""); if (url.startsWith("https://")) remoteUrl = url; else if (serverBase.isEmpty()) serverBase = url; }
-            if (serverBase.isEmpty()) serverBase = remoteUrl; savePrefs(); testConnection(); toast("配对信息已读取");
+            if (serverBase.isEmpty()) serverBase = remoteUrl;
+            if (pair.optBoolean("once", false)) { toast("配对信息已读取，正在换发设备令牌…"); exchangePairToken(token); }
+            else { serverToken = token; savePrefs(); testConnection(); toast("配对信息已读取"); }
         } catch (Exception e) { toast("无效的配对数据"); }
+    }
+    /** Burn the one-time pairing token for a revocable device token. */
+    private void exchangePairToken(String oneTimeToken) {
+        String base = serverBase.isEmpty() ? remoteUrl : serverBase;
+        if (base.isEmpty()) { toast("没有可用的服务器地址"); return; }
+        String name = Build.MODEL == null || Build.MODEL.isEmpty() ? "Android" : Build.MODEL;
+        async(() -> new JSONObject(httpPostWithToken(base, "/api/pair/exchange", json("name", name, "platform", "android"), oneTimeToken, 15000)), result -> {
+            serverToken = result.optString("token");
+            if (serverToken.isEmpty()) { toast("配对失败：服务器未返回设备令牌"); return; }
+            savePrefs(); testConnection(); toast("配对成功，已换发本机设备令牌");
+        }, error -> toast("配对失败：" + error));
+    }
+    /** Broadcast a UDP probe and let the user pick one of the bridges that answered. */
+    private void discoverLan() {
+        toast("正在通过 UDP 广播搜索局域网设备…");
+        async(() -> LanDiscovery.scan(2000), devices -> {
+            if (devices.isEmpty()) { toast("没有发现设备（请确认手机与电脑在同一局域网）"); return; }
+            String[] labels = new String[devices.size()];
+            for (int i = 0; i < devices.size(); i++) { LanDiscovery.Device d = devices.get(i); labels[i] = d.name + "  " + d.version + "\n" + d.mac + "\n" + d.url; }
+            new AlertDialog.Builder(this).setTitle("发现设备").setItems(labels, (dialog, which) -> connectDiscovered(devices.get(which))).setNegativeButton("取消", null).show();
+        }, error -> toast("搜索失败：" + error));
+    }
+    private void connectDiscovered(LanDiscovery.Device device) {
+        serverBase = device.url; if (!device.mac.isEmpty()) wolMac = device.mac;
+        if (!device.token.isEmpty()) { toast("已发现 " + device.name + "，正在配对…"); exchangePairToken(device.token); }
+        else { savePrefs(); openConnection(); }
     }
     private void scanQr() { takePhoto(REQ_QR); }
     private void takePhoto(int request) {
@@ -850,7 +1010,7 @@ public final class MainActivity extends Activity {
     }
     private void decodeQr(Uri uri) {
         async(() -> {
-            Bitmap bitmap = BitmapFactory.decodeStream(getContentResolver().openInputStream(uri)); if (bitmap == null) throw new IOException("图片无效");
+            Bitmap bitmap = decodeSampled(uri, 1600);
             int[] pixels = new int[bitmap.getWidth() * bitmap.getHeight()]; bitmap.getPixels(pixels, 0, bitmap.getWidth(), 0, 0, bitmap.getWidth(), bitmap.getHeight());
             RGBLuminanceSource source = new RGBLuminanceSource(bitmap.getWidth(), bitmap.getHeight(), pixels);
             return new QRCodeReader().decode(new BinaryBitmap(new HybridBinarizer(source))).getText();
@@ -928,7 +1088,21 @@ public final class MainActivity extends Activity {
     private void openMemes() {
         pushNav(); currentPage = 7; LinearLayout page = pageBody(page("表情")); EditText query = input("搜索表情", ""); LinearLayout list = vertical(); page.addView(query); page.addView(list);
         page.addView(button("搜索", v -> async(() -> new JSONObject(httpGet("/api/dsh/memes?q=" + enc(query.getText().toString()) + "&limit=60")), result -> {
-            list.removeAllViews(); JSONArray rows = result.optJSONArray("items"); for (int i = 0; rows != null && i < rows.length(); i++) { JSONObject meme = rows.optJSONObject(i); list.addView(row(meme.optString("desc"), x -> { chatInput.append("[表情: " + meme.optString("desc") + "]"); onBackPressed(); })); }
+            list.removeAllViews(); JSONArray rows = result.optJSONArray("items");
+            if (rows == null || rows.length() == 0) { list.addView(tv("未找到表情", 14, MUTED)); return; }
+            for (int i = 0; i < rows.length(); i++) {
+                JSONObject meme = rows.optJSONObject(i);
+                String desc = meme.optString("desc", ""); String path = meme.optString("path", "");
+                LinearLayout item = new LinearLayout(this); item.setOrientation(LinearLayout.HORIZONTAL); item.setGravity(Gravity.CENTER_VERTICAL);
+                item.setPadding(dp(10), dp(8), dp(10), dp(8)); item.setBackground(round(CARD, 12));
+                ImageView thumb = new ImageView(this); thumb.setScaleType(ImageView.ScaleType.CENTER_CROP);
+                LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(dp(110), dp(110)); lp.setMargins(0, 0, dp(12), 0); thumb.setLayoutParams(lp); item.addView(thumb);
+                TextView label = tv(desc.isEmpty() ? "表情" : desc, 14, INK); item.addView(label);
+                item.setOnClickListener(clicked -> { chatInput.append("[表情: " + desc + "]"); onBackPressed(); });
+                list.addView(item);
+                if (!path.isEmpty()) loadImage(thumb, "/api/dsh/meme/image?path=" + enc(path));
+                else if (!desc.isEmpty()) loadImage(thumb, "/api/dsh/meme/image?desc=" + enc(desc));
+            }
         })));
     }
 
@@ -969,7 +1143,7 @@ public final class MainActivity extends Activity {
     }
     private void powerMenu() {
         String[] labels = {"关机", "重启", "锁定", "关闭显示器", "休眠"}; String[] actions = {"shutdown", "reboot", "lock", "monitor_off", "hibernate"};
-        choices("电源操作", labels, which -> confirm("确认" + labels[which], "此操作将直接控制电脑。", () -> postSimple("/api/power", json("action", actions[which]), () -> toast("命令已发送"))));
+        choices("电源操作", labels, which -> confirm("确认" + labels[which], "此操作将直接控制电脑。", () -> postSimple("/api/power", json("action", actions[which], "confirm", true), () -> toast("命令已发送"))));
     }
     private void wakeOnLan() { EditText mac = input("MAC 地址", wolMac); new AlertDialog.Builder(this).setTitle("局域网唤醒").setView(mac).setPositiveButton("唤醒", (d, w) -> postSimple("/api/wol", json("mac", mac.getText().toString()), () -> toast("魔术包已发送"))).setNegativeButton("取消", null).show(); }
     private volatile boolean screenRunning;
@@ -983,7 +1157,7 @@ public final class MainActivity extends Activity {
         screenRunning = true; image.setOnImageClickListener((normalizedX, normalizedY) -> {
             int x = screenX + (int)(normalizedX * screenWidth), y = screenY + (int)(normalizedY * screenHeight);
             postSimple("/api/mouse", json("action", "click", "x", x, "y", y, "button", "left"), () -> { }); });
-        netPool.execute(() -> { int monitor = -1; try { JSONObject displays = new JSONObject(httpGet("/api/screens")); JSONArray rows = displays.optJSONArray("screens");
+        netPool.execute(() -> { int monitor = screenMonitor; try { JSONObject displays = new JSONObject(httpGet("/api/screens")); JSONArray rows = displays.optJSONArray("screens");
             if (rows != null && rows.length() > 0) { int left = rows.getJSONObject(0).getInt("x"), top = rows.getJSONObject(0).getInt("y"), right = left, bottom = top;
                 for (int i = 0; i < rows.length(); i++) { JSONObject item = rows.getJSONObject(i); left = Math.min(left, item.getInt("x")); top = Math.min(top, item.getInt("y")); right = Math.max(right, item.getInt("x") + item.getInt("width")); bottom = Math.max(bottom, item.getInt("y") + item.getInt("height")); }
                 screenX = left; screenY = top; screenWidth = right - left; screenHeight = bottom - top; }
@@ -998,7 +1172,7 @@ public final class MainActivity extends Activity {
                 captureWidth = cropWidth; path += "&x=" + cropX + "&y=" + cropY + "&crop_w=" + cropWidth + "&crop_h=" + cropHeight;
             } else captureWidth = Math.min(1920, screenWidth);
             int regionLeft = frameLeft, regionTop = frameTop, regionWidth = frameWidth, regionHeight = frameHeight;
-            byte[] bytes = httpGetBytes(path + "&w=" + captureWidth); Bitmap frame = BitmapFactory.decodeByteArray(bytes, 0, bytes.length); ui.post(() -> { image.setFrameRegion(regionLeft, regionTop, regionWidth, regionHeight); image.setImageBitmap(frame); }); Thread.sleep(highResolution ? 450 : 250); } catch (Exception e) { try { Thread.sleep(1500); } catch (InterruptedException ignored) { return; } } } });
+            byte[] bytes = httpGetBytes(path + "&w=" + captureWidth + "&quality=" + screenQuality); Bitmap frame = BitmapFactory.decodeByteArray(bytes, 0, bytes.length); ui.post(() -> { image.setFrameRegion(regionLeft, regionTop, regionWidth, regionHeight); image.setImageBitmap(frame); }); Thread.sleep(highResolution ? Math.max(screenDelay, 300) : screenDelay); } catch (Exception e) { try { Thread.sleep(1500); } catch (InterruptedException ignored) { return; } } } });
     }
     private void openTerminal() {
         pushNav(); currentPage = 11; LinearLayout page = pageBody(page("终端")); TextView output = tv("", 12, INK); output.setTypeface(android.graphics.Typeface.MONOSPACE); output.setTextIsSelectable(true); page.addView(output);
@@ -1007,7 +1181,7 @@ public final class MainActivity extends Activity {
         page.addView(button("关闭终端", v -> { terminalOpen = false; postSimple("/api/shell/close", new JSONObject(), () -> toast("终端已关闭")); }));
     }
     private void pollTerminal(TextView output) {
-        if (!terminalOpen || currentPage != 11) return; async(() -> new JSONObject(httpGet("/api/shell/read?since=" + terminalPos)), result -> { output.append(result.optString("data")); terminalPos = result.optInt("pos", terminalPos); ui.postDelayed(() -> pollTerminal(output), 700); });
+        if (!terminalOpen || currentPage != 11) return; async(() -> new JSONObject(httpGet("/api/shell/read?since=" + terminalPos)), result -> { output.append(Ansi.render(result.optString("data"), INK)); terminalPos = result.optInt("pos", terminalPos); ui.postDelayed(() -> pollTerminal(output), 700); });
     }
 
     private void openFun() {
@@ -1037,6 +1211,35 @@ public final class MainActivity extends Activity {
             }, "dsh-recorder").start();
         } catch (Exception e) { recording = false; toast("无法录音：" + e.getMessage()); }
     }
+    void toggleContinuousRecording() {
+        if (recording) { recording = false; toast("正在完成连续识别…"); return; }
+        if (Build.VERSION.SDK_INT >= 23 && checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) { requestPermissions(new String[]{Manifest.permission.RECORD_AUDIO}, 22); return; }
+        try {
+            int rate = 16000, min = AudioRecord.getMinBufferSize(rate, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT);
+            recorder = new AudioRecord(MediaRecorder.AudioSource.MIC, rate, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT, Math.max(min, 8192));
+            voiceSessionId = java.util.UUID.randomUUID().toString().replace("-", "").substring(0, 12);
+            recorder.startRecording(); recording = true; toast("连续语音识别中，再次点击停止");
+            new Thread(() -> {
+                byte[] buffer = new byte[8192]; ByteArrayOutputStream chunk = new ByteArrayOutputStream();
+                while (recording) {
+                    int n = recorder.read(buffer, 0, buffer.length);
+                    if (n > 0) chunk.write(buffer, 0, n);
+                    if (chunk.size() >= 64000) { sendVoiceChunk(wav(chunk.toByteArray(), rate), false); chunk.reset(); }
+                }
+                if (chunk.size() > 0) sendVoiceChunk(wav(chunk.toByteArray(), rate), false);
+                try { recorder.stop(); } catch (Exception ignored) { }
+                recorder.release(); recorder = null;
+                try { sendVoiceChunk(new byte[0], true); } catch (Exception ignored) { }
+            }, "dsh-continuous-voice").start();
+        } catch (Exception e) { recording = false; toast("无法连续录音：" + e.getMessage()); }
+    }
+    private void sendVoiceChunk(byte[] audio, boolean last) {
+        try {
+            String encoded = Base64.encodeToString(audio, Base64.NO_WRAP);
+            JSONObject result = new JSONObject(httpPostTimeout("/api/stt/chunk", json("id", voiceSessionId, "data", encoded, "final", last), 60000));
+            String delta = result.optString("delta"); if (!delta.isEmpty()) ui.post(() -> { if (chatInput != null) chatInput.append(delta); });
+        } catch (Exception e) { ui.post(() -> toast("连续识别失败：" + errorText(e))); }
+    }
     private byte[] wav(byte[] pcmData, int rate) {
         ByteArrayOutputStream out = new ByteArrayOutputStream(); writeAscii(out, "RIFF"); littleInt(out, 36 + pcmData.length); writeAscii(out, "WAVEfmt "); littleInt(out, 16); littleShort(out, 1); littleShort(out, 1);
         littleInt(out, rate); littleInt(out, rate * 2); littleShort(out, 2); littleShort(out, 16); writeAscii(out, "data"); littleInt(out, pcmData.length); out.write(pcmData, 0, pcmData.length); return out.toByteArray();
@@ -1046,25 +1249,32 @@ public final class MainActivity extends Activity {
     private void littleShort(ByteArrayOutputStream out, int value) { out.write(value & 255); out.write(value >> 8 & 255); }
     private String httpPostBytes(String path, byte[] bytes, String type) throws IOException {
         HttpURLConnection c = (HttpURLConnection)new URL(serverBase + path).openConnection(); c.setRequestMethod("POST"); c.setDoOutput(true); c.setConnectTimeout(6000); c.setReadTimeout(60000);
-        c.setRequestProperty("X-Bridge-Token", serverToken); c.setRequestProperty("Content-Type", type); c.setFixedLengthStreamingMode(bytes.length); try (OutputStream out = c.getOutputStream()) { out.write(bytes); }
+        c.setRequestProperty("X-Bridge-Token", serverToken); c.setRequestProperty("Content-Type", type); c.setFixedLengthStreamingMode(bytes.length);
+        String otp = Totp.now(prefs.getString("totpSecret", "")); if (!otp.isEmpty()) c.setRequestProperty("X-Bridge-OTP", otp);
+        try (OutputStream out = c.getOutputStream()) { out.write(bytes); }
         int status = c.getResponseCode(); byte[] result = readAll(status >= 400 ? c.getErrorStream() : c.getInputStream()); if (status >= 400) throw new IOException(new String(result, StandardCharsets.UTF_8)); return new String(result, StandardCharsets.UTF_8);
     }
-    @Override public void onRequestPermissionsResult(int request, String[] permissions, int[] results) { super.onRequestPermissionsResult(request, permissions, results); if (request == 21 && results.length > 0 && results[0] == PackageManager.PERMISSION_GRANTED) toggleRecording(); }
+    @Override public void onRequestPermissionsResult(int request, String[] permissions, int[] results) { super.onRequestPermissionsResult(request, permissions, results); if (request == 21 && results.length > 0 && results[0] == PackageManager.PERMISSION_GRANTED) toggleRecording(); if (request == 22 && results.length > 0 && results[0] == PackageManager.PERMISSION_GRANTED) toggleContinuousRecording(); }
 
     @Override protected void onActivityResult(int request, int result, Intent data) {
         super.onActivityResult(request, result, data); if (result != RESULT_OK) return;
         if (request == REQ_QR || request == REQ_CAMERA) { if (request == REQ_QR) decodeQr(cameraUri); else saveAvatar(cameraUri); return; }
+        if (request == 16) { if (data != null && data.getData() != null) FeatureCenter.upload(data.getData()); return; }
         if (data == null || data.getData() == null) return; Uri uri = data.getData();
         if (request == REQ_AVATAR) saveAvatar(uri); else if (request == REQ_IMAGE) netPool.execute(() -> { try { addImage(uri); } catch (Exception e) { ui.post(() -> toast(e.getMessage())); } });
         else if (request == REQ_FILE) netPool.execute(() -> { try { addFile(uri); } catch (Exception e) { ui.post(() -> toast(e.getMessage())); } });
     }
     private void addImage(Uri uri) throws Exception {
-        if (pendingImages.length() >= 9) throw new IOException("最多添加 9 张图片"); Bitmap bitmap = BitmapFactory.decodeStream(getContentResolver().openInputStream(uri)); if (bitmap == null) throw new IOException("图片无效");
+        if (pendingImages.length() >= 9) throw new IOException("最多添加 9 张图片"); Bitmap bitmap = decodeSampled(uri, 2560);
         float ratio = Math.min(1, 1280f / Math.max(bitmap.getWidth(), bitmap.getHeight())); if (ratio < 1) bitmap = Bitmap.createScaledBitmap(bitmap, Math.round(bitmap.getWidth() * ratio), Math.round(bitmap.getHeight() * ratio), true);
         ByteArrayOutputStream out = new ByteArrayOutputStream(); bitmap.compress(Bitmap.CompressFormat.JPEG, 85, out); pendingImages.put(Base64.encodeToString(out.toByteArray(), Base64.NO_WRAP)); int count = pendingImages.length();
         ui.post(() -> { renderPendingAttachments(); toast("图片已添加（" + count + "/9）"); });
     }
     private void addFile(Uri uri) throws Exception {
+        long declared = -1; try (android.database.Cursor cursor = getContentResolver().query(uri, null, null, null, null)) {
+            if (cursor != null && cursor.moveToFirst()) { int index = cursor.getColumnIndex(android.provider.OpenableColumns.SIZE); if (index >= 0 && !cursor.isNull(index)) declared = cursor.getLong(index); }
+        }
+        if (declared > 12 * 1024 * 1024) throw new IOException("文件不能超过 12MB");
         byte[] bytes = readAll(getContentResolver().openInputStream(uri)); if (bytes.length > 12 * 1024 * 1024) throw new IOException("文件不能超过 12MB"); String name = queryName(uri);
         pendingFiles.put(json("name", name, "data", Base64.encodeToString(bytes, Base64.NO_WRAP))); ui.post(() -> { renderPendingAttachments(); toast("文件已添加：" + name); });
     }
@@ -1073,7 +1283,7 @@ public final class MainActivity extends Activity {
         return uri.getLastPathSegment() == null ? "upload.bin" : uri.getLastPathSegment();
     }
     private void saveAvatar(Uri uri) {
-        try { Bitmap bitmap = BitmapFactory.decodeStream(getContentResolver().openInputStream(uri)); ByteArrayOutputStream out = new ByteArrayOutputStream(); bitmap.compress(Bitmap.CompressFormat.JPEG, 75, out);
+        try { Bitmap bitmap = decodeSampled(uri, 1024); ByteArrayOutputStream out = new ByteArrayOutputStream(); bitmap.compress(Bitmap.CompressFormat.JPEG, 75, out);
             prefs.edit().putString("avatar", Base64.encodeToString(out.toByteArray(), Base64.NO_WRAP)).apply(); toast("头像已保存");
         } catch (Exception e) { toast("头像保存失败"); }
     }
@@ -1115,13 +1325,13 @@ public final class MainActivity extends Activity {
                 PackageInstaller.SessionParams params = new PackageInstaller.SessionParams(PackageInstaller.SessionParams.MODE_FULL_INSTALL); if (Build.VERSION.SDK_INT >= 31) params.setAppPackageName(getPackageName()); int id = installer.createSession(params); session = installer.openSession(id);
                 try (OutputStream out = session.openWrite(apk.getName(), 0, apk.length()); FileInputStream in = new FileInputStream(apk)) { byte[] buffer = new byte[65536]; int n; while ((n = in.read(buffer)) >= 0) out.write(buffer, 0, n); session.fsync(out); }
                 PendingIntent pending = PendingIntent.getBroadcast(this, id, new Intent(action).setPackage(getPackageName()), PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_MUTABLE); session.commit(pending.getIntentSender());
-            } catch (Exception e) { if (session != null) session.abandon(); ui.post(() -> toast("安装失败：" + e.getMessage())); }
+            } catch (Exception e) { if (session != null) session.abandon(); ui.post(() -> { try { unregisterReceiver(receiver); } catch (Exception ignored) { } toast("安装失败：" + e.getMessage()); }); }
         });
     }
 
     @Override protected void onDestroy() {
         destroyed = true; chatOpen = false; screenRunning = false; terminalOpen = false; closeStream(); if (recording) recording = false;
         try { new Thread(() -> { try { httpPost("/api/client/exit", new JSONObject()); } catch (Exception ignored) { } }).start(); } catch (Exception ignored) { }
-        netPool.shutdownNow(); imgPool.shutdownNow(); ui.removeCallbacksAndMessages(null); super.onDestroy();
+        PhoneControlPoller.stop(); FeatureCenter.detach(); netPool.shutdownNow(); imgPool.shutdownNow(); ui.removeCallbacksAndMessages(null); super.onDestroy();
     }
 }

@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
-import { promptAction } from '@kit.ArkUI';
+import { display, promptAction } from '@kit.ArkUI';
 import { scanBarcode, scanCore } from '@kit.ScanKit';
 import { ApiClient } from '../common/ApiClient';
 import { Message, Session, StreamFrame } from '../common/Models';
+import { FeatureCenter } from '../common/FeatureCenter';
 
 @Entry
 @Component
@@ -10,6 +11,7 @@ struct Index {
   @StorageLink('serverBase') serverBase: string = 'http://127.0.0.1:8770';
   @StorageLink('serverToken') serverToken: string = '';
   @StorageLink('themeDark') themeDark: boolean = false;
+  @StorageLink('english') english: boolean = false;
   @State private sessions: Session[] = [];
   @State private messages: Message[] = [];
   @State private page: number = 0;
@@ -30,6 +32,7 @@ struct Index {
     PersistentStorage.persistProp('serverBase', this.serverBase);
     PersistentStorage.persistProp('serverToken', this.serverToken);
     PersistentStorage.persistProp('themeDark', false);
+    PersistentStorage.persistProp('english', false);
     this.api.base = this.serverBase;
     this.api.token = this.serverToken;
     this.backend = await this.api.backend();
@@ -89,6 +92,7 @@ struct Index {
 
   private async openChat(session: Session): Promise<void> {
     this.sid = session.id;
+    AppStorage.setOrCreate('currentSid', this.sid);
     this.chatTitle = session.title;
     this.page = 1;
     this.messages = [];
@@ -135,10 +139,10 @@ struct Index {
     this.sending = true;
     this.streamText = '';
     this.reasoning = '';
-    this.messages = this.messages.concat([{ role: 'user', seq: Date.now(), messageId: '', text, reasoning: '' }]);
+    this.messages = this.messages.concat([{ role: 'user', seq: Date.now(), messageId: '', text, reasoning: '', images: [], files: [] }]);
     this.scroller.scrollEdge(Edge.Bottom);
     try {
-      await this.api.send(this.sid, text, `${Date.now()}-${Math.random()}`);
+      await this.api.send(this.sid, text, `${Date.now()}-${Math.floor(Math.random() * 1000000000)}`);
       this.startStream();
     } catch (error) {
       this.report(error as Error);
@@ -162,8 +166,42 @@ struct Index {
       const result = await scanBarcode.startScanForResult(getContext(this), options);
       const payload = JSON.parse(result.originalValue) as PairPayloadLocal;
       if (payload.type !== 'dsh-remote-pair') throw new Error('无效的配对二维码');
-      this.serverToken = payload.token;
-      this.serverBase = payload.servers.length > 0 ? payload.servers[0] : this.serverBase;
+      const servers: string[] = payload.servers ?? [];
+      // Prefer the HTTPS tunnel URL (reachable off-LAN); only fall back to a
+      // LAN address when the QR carries no https:// server.
+      let chosen: string = '';
+      for (const value of servers) {
+        if (typeof value === 'string' && value.toLowerCase().startsWith('https://')) {
+          chosen = value;
+          break;
+        }
+      }
+      if (chosen.length === 0) {
+        for (const value of servers) {
+          if (typeof value === 'string' && value.length > 0) {
+            chosen = value;
+            break;
+          }
+        }
+      }
+      if (chosen.length === 0) throw new Error('配对二维码没有可用的服务器地址');
+      // The QR's one-time token is exchanged against the scanned server first;
+      // serverBase / serverToken are written only after the exchange succeeds,
+      // so a failed exchange cannot leave half-applied pairing settings.
+      let nextToken: string = '';
+      if (payload.once) {
+        const client = new ApiClient();
+        client.base = chosen.replace(/\/$/, '');
+        client.token = payload.token;
+        const response = JSON.parse(await client.feature('/api/pair/exchange', { name: 'HarmonyOS', platform: 'harmony' })) as PairExchangeLocal;
+        if (!response.token) throw new Error('服务器未返回设备令牌');
+        nextToken = response.token;
+      } else {
+        nextToken = payload.token;
+      }
+      if (nextToken.length === 0) throw new Error('配对令牌为空');
+      this.serverBase = chosen.replace(/\/$/, '');
+      this.serverToken = nextToken;
       this.syncConnection();
       await this.testConnection();
     } catch (error) {
@@ -184,11 +222,13 @@ struct Index {
 
   build() {
     Column() {
-      this.Header(this.page === 0 ? 'DSH Remote' : this.page === 1 ? this.chatTitle : '连接设置')
+      this.Header(this.page === 0 ? 'DSH Remote' : this.page === 1 ? this.chatTitle : this.page === 3 ? (this.english ? 'Feature center' : '功能中心') : '连接设置')
       if (this.page === 0) {
         this.SessionPage()
       } else if (this.page === 1) {
         this.ChatPage()
+      } else if (this.page === 3) {
+        FeatureCenter({ api: this.api })
       } else {
         this.SettingsPage()
       }
@@ -202,6 +242,8 @@ struct Index {
         Button('新建').onClick(() => this.newSession())
         Button('刷新').onClick(() => this.loadSessions())
         Button('连接').onClick(() => { this.page = 2 })
+        Button(this.english ? 'Features' : '功能').onClick(() => { this.page = 3 })
+        Button(this.english ? '中文' : 'EN').onClick(() => { this.english = !this.english })
       }.padding(8)
       if (this.loading) LoadingProgress().width(36)
       List() {
@@ -214,8 +256,31 @@ struct Index {
             }.alignItems(HorizontalAlign.Start).width('100%').padding(14).backgroundColor(this.themeDark ? '#1C222D' : '#FFFFFF').borderRadius(14)
           }.padding(5).onClick(() => this.openChat(session))
         }, (session: Session) => session.id)
-      }.layoutWeight(1).width('100%')
+      }.layoutWeight(1).width('100%').lanes(this.isTablet() ? 2 : 1)
     }.layoutWeight(1)
+  }
+
+  private isTablet(): boolean {
+    const screen = display.getDefaultDisplaySync();
+    return screen.width / screen.densityPixels >= 600;
+  }
+
+  private markdown(text: string): string {
+    const escaped = text.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+    return escaped.replace(/\*\*(.+?)\*\*/g, '<b>$1</b>').replace(/`([^`]+)`/g, '<code>$1</code>').replace(/\n/g, '<br>');
+  }
+
+  private attachmentLabel(message: Message): string {
+    const parts: string[] = [];
+    if (message.files) {
+      for (const file of message.files) {
+        parts.push('附件 ' + file.name);
+      }
+    }
+    if (message.images && message.images.length > 0) {
+      parts.push(message.images.length + ' 张图片');
+    }
+    return parts.join('\n');
   }
 
   @Builder
@@ -226,7 +291,12 @@ struct Index {
           ListItem() {
             Column() {
               if (message.reasoning.length > 0) Text(message.reasoning).fontSize(12).fontColor('#697386')
-              Text(message.text).fontSize(16).fontColor(this.themeDark ? '#E9EDF5' : '#172033').textAlign(message.role === 'user' ? TextAlign.End : TextAlign.Start)
+              if (message.role === 'user') {
+                Text(message.text).fontSize(16).fontColor(this.themeDark ? '#E9EDF5' : '#172033').textAlign(TextAlign.End)
+              } else {
+                RichText(this.markdown(message.text)).width('100%')
+              }
+              if (this.attachmentLabel(message).length > 0) Text(this.attachmentLabel(message)).fontSize(13).fontColor('#356fe5')
             }.width('100%').padding(14).backgroundColor(message.role === 'user' ? '#E8F0FF' : (this.themeDark ? '#1C222D' : '#FFFFFF')).borderRadius(14)
           }.padding(5)
         }, (message: Message) => `${message.messageId}-${message.seq}`)
@@ -258,6 +328,8 @@ struct Index {
           Text('深色主题').layoutWeight(1)
           Toggle({ type: ToggleType.Switch, isOn: this.themeDark }).onChange((value: boolean) => { this.themeDark = value })
         }.padding(16)
+        Text('注意：Harmony 端暂不支持 TOTP 二次验证。若 bridge 已启用 TOTP，本端请求会返回 401；请改用 Android 或网页客户端，或先关闭 TOTP。')
+          .fontSize(12).fontColor('#B54708').margin(16)
         Text('NFC 配对将在后续版本提供。').fontSize(12).fontColor('#697386').margin(16)
       }.width('100%')
     }.layoutWeight(1)
@@ -268,5 +340,11 @@ interface PairPayloadLocal {
   type: string;
   v: number;
   token: string;
+  once?: boolean;
   servers: string[];
+}
+
+interface PairExchangeLocal {
+  ok: boolean;
+  token?: string;
 }

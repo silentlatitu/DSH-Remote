@@ -42,21 +42,280 @@ fn base64(data: &[u8]) -> String {
     output
 }
 
-fn message_type_is(text: &str, expected: &str) -> bool {
-    for (index, _) in text.match_indices("\"type\"") {
-        let tail = &text[index + 6..];
-        let Some(after_colon) = tail.trim_start().strip_prefix(':') else {
-            continue;
-        };
-        let after_colon = after_colon.trim_start();
-        let Some(value) = after_colon.strip_prefix('"') else {
-            continue;
-        };
-        if value.starts_with(expected) && value.as_bytes().get(expected.len()) == Some(&b'"') {
-            return true;
+struct JsonParser<'a> {
+    input: &'a [u8],
+    position: usize,
+}
+
+impl<'a> JsonParser<'a> {
+    fn new(text: &'a str) -> Self {
+        Self {
+            input: text.as_bytes(),
+            position: 0,
         }
     }
-    false
+
+    fn skip_whitespace(&mut self) {
+        while self
+            .input
+            .get(self.position)
+            .is_some_and(|byte| matches!(byte, b' ' | b'\n' | b'\r' | b'\t'))
+        {
+            self.position += 1;
+        }
+    }
+
+    fn consume(&mut self, expected: u8) -> bool {
+        if self.input.get(self.position) != Some(&expected) {
+            return false;
+        }
+        self.position += 1;
+        true
+    }
+
+    fn parse_hex4(&mut self) -> Option<u16> {
+        let mut value = 0u16;
+        for _ in 0..4 {
+            let digit = (*self.input.get(self.position)? as char).to_digit(16)? as u16;
+            self.position += 1;
+            value = (value << 4) | digit;
+        }
+        Some(value)
+    }
+
+    fn parse_string(&mut self) -> Option<String> {
+        if !self.consume(b'"') {
+            return None;
+        }
+        let mut value = String::new();
+        let mut start = self.position;
+        while self.position < self.input.len() {
+            match self.input[self.position] {
+                b'"' => {
+                    value.push_str(std::str::from_utf8(&self.input[start..self.position]).ok()?);
+                    self.position += 1;
+                    return Some(value);
+                }
+                b'\\' => {
+                    value.push_str(std::str::from_utf8(&self.input[start..self.position]).ok()?);
+                    self.position += 1;
+                    let escape = *self.input.get(self.position)?;
+                    self.position += 1;
+                    match escape {
+                        b'"' => value.push('"'),
+                        b'\\' => value.push('\\'),
+                        b'/' => value.push('/'),
+                        b'b' => value.push('\u{0008}'),
+                        b'f' => value.push('\u{000c}'),
+                        b'n' => value.push('\n'),
+                        b'r' => value.push('\r'),
+                        b't' => value.push('\t'),
+                        b'u' => {
+                            let first = self.parse_hex4()?;
+                            let scalar = if (0xD800..=0xDBFF).contains(&first) {
+                                if !self.consume(b'\\') || !self.consume(b'u') {
+                                    return None;
+                                }
+                                let second = self.parse_hex4()?;
+                                if !(0xDC00..=0xDFFF).contains(&second) {
+                                    return None;
+                                }
+                                0x10000
+                                    + (((first as u32 - 0xD800) << 10) | (second as u32 - 0xDC00))
+                            } else if (0xDC00..=0xDFFF).contains(&first) {
+                                return None;
+                            } else {
+                                first as u32
+                            };
+                            value.push(char::from_u32(scalar)?);
+                        }
+                        _ => return None,
+                    }
+                    start = self.position;
+                }
+                byte if byte < 0x20 => return None,
+                _ => self.position += 1,
+            }
+        }
+        None
+    }
+
+    fn skip_literal(&mut self, literal: &[u8]) -> Option<()> {
+        if self
+            .input
+            .get(self.position..self.position + literal.len())?
+            != literal
+        {
+            return None;
+        }
+        self.position += literal.len();
+        Some(())
+    }
+
+    fn skip_number(&mut self) -> Option<()> {
+        self.consume(b'-');
+        match self.input.get(self.position)? {
+            b'0' => self.position += 1,
+            b'1'..=b'9' => {
+                while self
+                    .input
+                    .get(self.position)
+                    .is_some_and(|byte| byte.is_ascii_digit())
+                {
+                    self.position += 1;
+                }
+            }
+            _ => return None,
+        }
+        if self.consume(b'.') {
+            let start = self.position;
+            while self
+                .input
+                .get(self.position)
+                .is_some_and(|byte| byte.is_ascii_digit())
+            {
+                self.position += 1;
+            }
+            if self.position == start {
+                return None;
+            }
+        }
+        if self
+            .input
+            .get(self.position)
+            .is_some_and(|byte| matches!(byte, b'e' | b'E'))
+        {
+            self.position += 1;
+            if self
+                .input
+                .get(self.position)
+                .is_some_and(|byte| matches!(byte, b'+' | b'-'))
+            {
+                self.position += 1;
+            }
+            let start = self.position;
+            while self
+                .input
+                .get(self.position)
+                .is_some_and(|byte| byte.is_ascii_digit())
+            {
+                self.position += 1;
+            }
+            if self.position == start {
+                return None;
+            }
+        }
+        Some(())
+    }
+
+    fn skip_value(&mut self, depth: usize) -> Option<()> {
+        if depth > 128 {
+            return None;
+        }
+        self.skip_whitespace();
+        match *self.input.get(self.position)? {
+            b'"' => {
+                self.parse_string()?;
+                Some(())
+            }
+            b'{' => {
+                self.position += 1;
+                self.skip_whitespace();
+                if self.consume(b'}') {
+                    return Some(());
+                }
+                loop {
+                    self.skip_whitespace();
+                    self.parse_string()?;
+                    self.skip_whitespace();
+                    if !self.consume(b':') {
+                        return None;
+                    }
+                    self.skip_value(depth + 1)?;
+                    self.skip_whitespace();
+                    if self.consume(b'}') {
+                        break;
+                    }
+                    if !self.consume(b',') {
+                        return None;
+                    }
+                }
+                Some(())
+            }
+            b'[' => {
+                self.position += 1;
+                self.skip_whitespace();
+                if self.consume(b']') {
+                    return Some(());
+                }
+                loop {
+                    self.skip_value(depth + 1)?;
+                    self.skip_whitespace();
+                    if self.consume(b']') {
+                        break;
+                    }
+                    if !self.consume(b',') {
+                        return None;
+                    }
+                }
+                Some(())
+            }
+            b't' => self.skip_literal(b"true"),
+            b'f' => self.skip_literal(b"false"),
+            b'n' => self.skip_literal(b"null"),
+            b'-' | b'0'..=b'9' => self.skip_number(),
+            _ => None,
+        }
+    }
+}
+
+fn message_type(text: &str) -> Option<String> {
+    let mut parser = JsonParser::new(text);
+    parser.skip_whitespace();
+    if !parser.consume(b'{') {
+        return None;
+    }
+    let mut result = None;
+    parser.skip_whitespace();
+    if parser.consume(b'}') {
+        return None;
+    }
+    loop {
+        parser.skip_whitespace();
+        let key = parser.parse_string()?;
+        parser.skip_whitespace();
+        if !parser.consume(b':') {
+            return None;
+        }
+        parser.skip_whitespace();
+        if key == "type" && parser.input.get(parser.position) == Some(&b'"') {
+            result = Some(parser.parse_string()?);
+        } else {
+            parser.skip_value(0)?;
+            if key == "type" {
+                result = None;
+            }
+        }
+        parser.skip_whitespace();
+        if parser.consume(b'}') {
+            break;
+        }
+        if !parser.consume(b',') {
+            return None;
+        }
+    }
+    parser.skip_whitespace();
+    if parser.position != parser.input.len() {
+        return None;
+    }
+    result
+}
+
+fn forward_message(output: &mut impl Write, kind: &str, text: &str) -> std::io::Result<bool> {
+    let terminal = kind != "kimi" && message_type(text).as_deref() == Some("error");
+    writeln!(output, "{}", text)?;
+    output.flush()?;
+    Ok(!terminal)
 }
 
 fn sha1(data: &[u8]) -> [u8; 20] {
@@ -117,12 +376,33 @@ fn sha1(data: &[u8]) -> [u8; 20] {
     output
 }
 
-fn read_frame(stream: &mut TcpStream) -> Result<Option<Vec<u8>>, Box<dyn Error>> {
+fn read_exact_buffered(
+    stream: &mut TcpStream,
+    carry: &mut Vec<u8>,
+    buffer: &mut [u8],
+) -> Result<(), Box<dyn Error>> {
+    let mut filled = 0;
+    while filled < buffer.len() {
+        if !carry.is_empty() {
+            let take = carry.len().min(buffer.len() - filled);
+            buffer[filled..filled + take].copy_from_slice(&carry[..take]);
+            carry.drain(..take);
+            filled += take;
+            continue;
+        }
+        stream.read_exact(&mut buffer[filled..])?;
+        filled = buffer.len();
+    }
+    Ok(())
+}
+
+fn read_frame(stream: &mut TcpStream, carry: &mut Vec<u8>) -> Result<Option<Vec<u8>>, Box<dyn Error>> {
+    const MAX_MESSAGE: usize = 16 * 1024 * 1024;
     let mut message = Vec::new();
     let mut message_opcode = 0;
     loop {
         let mut header = [0u8; 2];
-        stream.read_exact(&mut header)?;
+        read_exact_buffered(stream, carry, &mut header)?;
         let final_frame = header[0] & 0x80 != 0;
         let opcode = header[0] & 0x0f;
         let masked = header[1] & 0x80 != 0;
@@ -132,11 +412,11 @@ fn read_frame(stream: &mut TcpStream) -> Result<Option<Vec<u8>>, Box<dyn Error>>
         let mut length = (header[1] & 0x7f) as usize;
         if length == 126 {
             let mut bytes = [0u8; 2];
-            stream.read_exact(&mut bytes)?;
+            read_exact_buffered(stream, carry, &mut bytes)?;
             length = u16::from_be_bytes(bytes) as usize;
         } else if length == 127 {
             let mut bytes = [0u8; 8];
-            stream.read_exact(&mut bytes)?;
+            read_exact_buffered(stream, carry, &mut bytes)?;
             let wide = u64::from_be_bytes(bytes);
             if wide > 1_048_576 {
                 return Err("WebSocket frame exceeds 1 MiB".into());
@@ -146,12 +426,18 @@ fn read_frame(stream: &mut TcpStream) -> Result<Option<Vec<u8>>, Box<dyn Error>>
         if length > 1_048_576 {
             return Err("WebSocket frame exceeds 1 MiB".into());
         }
+        // RFC 6455 §5.5: control frames must not be fragmented and their
+        // payload is limited to 125 bytes.  Reject before reading the payload.
+        let is_control = matches!(opcode, 0x8 | 0x9 | 0xA);
+        if is_control && (!final_frame || length > 125) {
+            return Err("invalid WebSocket control frame".into());
+        }
         let mut mask = [0u8; 4];
         if masked {
-            stream.read_exact(&mut mask)?;
+            read_exact_buffered(stream, carry, &mut mask)?;
         }
         let mut payload = vec![0u8; length];
-        stream.read_exact(&mut payload)?;
+        read_exact_buffered(stream, carry, &mut payload)?;
         if masked {
             for (index, byte) in payload.iter_mut().enumerate() {
                 *byte ^= mask[index % 4];
@@ -165,10 +451,24 @@ fn read_frame(stream: &mut TcpStream) -> Result<Option<Vec<u8>>, Box<dyn Error>>
             }
             0xA => continue,
             0x1 | 0x2 => {
+                // A new data frame must not start while a fragmented message
+                // is still open; otherwise old and new payloads would be
+                // concatenated into one corrupted message.
+                if message_opcode != 0 {
+                    return Err("WebSocket data frame during an unfinished fragmented message".into());
+                }
                 message_opcode = opcode;
+                if message.len() + payload.len() > MAX_MESSAGE {
+                    return Err("WebSocket message exceeds 16 MiB".into());
+                }
                 message.extend(payload);
             }
-            0x0 if message_opcode != 0 => message.extend(payload),
+            0x0 if message_opcode != 0 => {
+                if message.len() + payload.len() > MAX_MESSAGE {
+                    return Err("WebSocket message exceeds 16 MiB".into());
+                }
+                message.extend(payload);
+            }
             _ => return Err("unsupported WebSocket frame".into()),
         }
         if final_frame {
@@ -236,7 +536,15 @@ fn stream() -> Result<(), Box<dyn Error>> {
         }
         response.extend(&buffer[..count]);
     }
-    let status = String::from_utf8_lossy(&response);
+    // Frames sent by the server right after the handshake may share the last
+    // read(): keep the bytes after \r\n\r\n instead of dropping them.
+    let header_end = response
+        .windows(4)
+        .position(|window| window == b"\r\n\r\n")
+        .ok_or("invalid WebSocket handshake")?
+        + 4;
+    let mut carry: Vec<u8> = response[header_end..].to_vec();
+    let status = String::from_utf8_lossy(&response[..header_end]);
     if !status.starts_with("HTTP/1.1 101") {
         return Err(format!(
             "WebSocket handshake failed: {}",
@@ -266,20 +574,13 @@ fn stream() -> Result<(), Box<dyn Error>> {
     let stdout = std::io::stdout();
     let mut output = stdout.lock();
     loop {
-        let Some(payload) = read_frame(&mut socket)? else {
+        let Some(payload) = read_frame(&mut socket, &mut carry)? else {
             break;
         };
         let text = String::from_utf8(payload)?;
-        if kind != "kimi" && message_type_is(&text, "error") {
-            writeln!(
-                output,
-                "{{\"type\":\"error\",\"error\":\"DSH stream error\"}}"
-            )?;
-            output.flush()?;
+        if !forward_message(&mut output, &kind, &text)? {
             break;
         }
-        writeln!(output, "{}", text)?;
-        output.flush()?;
     }
     Ok(())
 }
@@ -521,7 +822,34 @@ fn capture() -> Result<(), Box<dyn Error>> {
 
 #[cfg(test)]
 mod tests {
-    use super::{base64, message_type_is, sha1};
+    use super::{base64, forward_message, message_type, read_frame, sha1};
+    use std::io::Write;
+    use std::net::{TcpListener, TcpStream};
+
+    fn raw_frame(final_frame: bool, opcode: u8, payload: &[u8]) -> Vec<u8> {
+        let mut frame = vec![(if final_frame { 0x80 } else { 0 }) | opcode];
+        let length = payload.len();
+        if length <= 125 {
+            frame.push(length as u8);
+        } else if length <= 65_535 {
+            frame.push(126);
+            frame.extend((length as u16).to_be_bytes());
+        } else {
+            frame.push(127);
+            frame.extend((length as u64).to_be_bytes());
+        }
+        frame.extend_from_slice(payload);
+        frame
+    }
+
+    fn socket_pair() -> (TcpStream, TcpStream) {
+        // (client writer, read_frame side reader)
+        let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind loopback listener");
+        let address = listener.local_addr().expect("listener address");
+        let client = TcpStream::connect(address).expect("connect loopback");
+        let (server, _) = listener.accept().expect("accept loopback");
+        (client, server)
+    }
 
     #[test]
     fn base64_vectors() {
@@ -538,8 +866,109 @@ mod tests {
     }
 
     #[test]
-    fn json_type_allows_whitespace() {
-        assert!(message_type_is("{\"type\" : \"error\"}", "error"));
-        assert!(!message_type_is("{\"type\":\"item\"}", "error"));
+    fn json_type_reads_only_top_level_strings() {
+        assert_eq!(
+            message_type("{\"type\" : \"error\"}").as_deref(),
+            Some("error")
+        );
+        assert_eq!(message_type("{\"type\":\"item\"}").as_deref(), Some("item"));
+        assert_eq!(
+            message_type(r#"{"\u0074ype":"err\u006fr"}"#).as_deref(),
+            Some("error")
+        );
+        assert_eq!(message_type(r#"{"type":{"type":"error"}}"#), None);
+    }
+
+    #[test]
+    fn dsh_transport_error_is_preserved_and_ends_stream() {
+        let text = r#"{"streamId":"s","type":"error","error":{"error":"upstream failed","code":"session_expired"}}"#;
+        let mut output = Vec::new();
+        assert!(!forward_message(&mut output, "dsh", text).unwrap());
+        assert_eq!(output, format!("{text}\n").into_bytes());
+    }
+
+    #[test]
+    fn nested_error_and_error_like_string_do_not_end_dsh_stream() {
+        let text = r#"{"streamId":"s","value":[{"type":"error","error":{"code":"item_failed","message":"recoverable"}},{"type":"text","text":"literal \"type\":\"error\", with } and ]"}],"type":"item"}"#;
+        let mut output = Vec::new();
+        assert!(forward_message(&mut output, "dsh", text).unwrap());
+        assert_eq!(output, format!("{text}\n").into_bytes());
+    }
+
+    #[test]
+    fn kimi_top_level_error_remains_a_normal_frame() {
+        let text = r#"{"type":"error","error":{"code":"item_failed","message":"recoverable"}}"#;
+        let mut output = Vec::new();
+        assert!(forward_message(&mut output, "kimi", text).unwrap());
+        assert_eq!(output, format!("{text}\n").into_bytes());
+    }
+
+    #[test]
+    fn fragmented_text_message_is_reassembled() {
+        let (mut writer, mut reader) = socket_pair();
+        let mut bytes = Vec::new();
+        bytes.extend(raw_frame(false, 0x1, b"hel"));
+        bytes.extend(raw_frame(false, 0x0, b"lo "));
+        bytes.extend(raw_frame(true, 0x0, b"world"));
+        writer.write_all(&bytes).unwrap();
+        let mut carry = Vec::new();
+        let message = read_frame(&mut reader, &mut carry).unwrap();
+        assert_eq!(message, Some(b"hello world".to_vec()));
+    }
+
+    #[test]
+    fn new_data_frame_during_fragmented_message_is_rejected() {
+        let (mut writer, mut reader) = socket_pair();
+        let mut bytes = Vec::new();
+        bytes.extend(raw_frame(false, 0x1, b"old-fragment"));
+        bytes.extend(raw_frame(true, 0x1, b"new-message"));
+        writer.write_all(&bytes).unwrap();
+        let mut carry = Vec::new();
+        let error = read_frame(&mut reader, &mut carry).unwrap_err();
+        assert!(error.to_string().contains("fragmented"), "{error}");
+    }
+
+    #[test]
+    fn fragmented_control_frames_and_oversize_control_payloads_are_rejected() {
+        for (final_frame, opcode, payload) in [
+            (false, 0x9u8, &b"ping"[..]),
+            (false, 0x8u8, &b""[..]),
+            (true, 0x9u8, &[b'x'; 126][..]),
+            (true, 0xAu8, &[b'x'; 126][..]),
+        ] {
+            let (mut writer, mut reader) = socket_pair();
+            writer
+                .write_all(&raw_frame(final_frame, opcode, payload))
+                .unwrap();
+            let mut carry = Vec::new();
+            let error = read_frame(&mut reader, &mut carry).unwrap_err();
+            assert!(error.to_string().contains("control frame"), "{error}");
+        }
+    }
+
+    #[test]
+    fn short_final_ping_is_answered_with_pong() {
+        use std::io::Read;
+        let (mut writer, mut reader) = socket_pair();
+        writer
+            .set_read_timeout(Some(std::time::Duration::from_secs(3)))
+            .unwrap();
+        writer.write_all(&raw_frame(true, 0x9, b"hi")).unwrap();
+        let handle = std::thread::spawn(move || {
+            let mut carry = Vec::new();
+            matches!(read_frame(&mut reader, &mut carry), Ok(None))
+        });
+        let mut pong = [0u8; 8];
+        writer.read_exact(&mut pong).unwrap();
+        // write_frame masks client frames: FIN|0xA, masked length 2, 4-byte
+        // mask, then the masked "hi" payload.
+        assert_eq!(&pong[..2], &[0x8A, 0x82]);
+        assert_eq!(
+            [pong[6] ^ pong[2], pong[7] ^ pong[3]],
+            [b'h', b'i']
+        );
+        // The stream is still open: a close frame ends read_frame cleanly.
+        writer.write_all(&raw_frame(true, 0x8, &[])).unwrap();
+        assert!(handle.join().unwrap());
     }
 }
