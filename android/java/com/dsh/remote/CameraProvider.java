@@ -25,9 +25,18 @@ public final class CameraProvider extends ContentProvider {
         return file;
     }
 
+    static int modeToMode(String mode) {
+        if ("r".equals(mode)) return ParcelFileDescriptor.MODE_READ_ONLY;
+        if ("w".equals(mode) || "wt".equals(mode)) return ParcelFileDescriptor.MODE_WRITE_ONLY | ParcelFileDescriptor.MODE_CREATE | ParcelFileDescriptor.MODE_TRUNCATE;
+        if ("wa".equals(mode)) return ParcelFileDescriptor.MODE_WRITE_ONLY | ParcelFileDescriptor.MODE_CREATE | ParcelFileDescriptor.MODE_APPEND;
+        if ("rw".equals(mode)) return ParcelFileDescriptor.MODE_READ_WRITE | ParcelFileDescriptor.MODE_CREATE;
+        if ("rwt".equals(mode)) return ParcelFileDescriptor.MODE_READ_WRITE | ParcelFileDescriptor.MODE_CREATE | ParcelFileDescriptor.MODE_TRUNCATE;
+        throw new IllegalArgumentException("Invalid mode: " + mode);
+    }
+
     @Override public ParcelFileDescriptor openFile(Uri uri, String mode) throws FileNotFoundException {
         try {
-            return ParcelFileDescriptor.open(resolve(uri), ParcelFileDescriptor.MODE_READ_ONLY);
+            return ParcelFileDescriptor.open(resolve(uri), modeToMode(mode));
         } catch (java.io.IOException e) {
             throw new FileNotFoundException(e.getMessage());
         }

@@ -11,12 +11,20 @@ export interface Session {
   archived: boolean;
 }
 
+export interface FileRef {
+  id: string;
+  name: string;
+  size: number;
+}
+
 export interface Message {
   role: string;
   seq: number;
   messageId: string;
   text: string;
   reasoning: string;
+  images?: string[];
+  files?: FileRef[];
 }
 
 export interface Endpoint {

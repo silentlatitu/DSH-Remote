@@ -1,11 +1,15 @@
 # SPDX-License-Identifier: Apache-2.0
 from __future__ import annotations
 
+import hashlib
 import http.client
 import io
 import json
 import os
 from pathlib import Path
+import socket
+import struct
+import subprocess
 import sys
 import tempfile
 import threading
@@ -13,13 +17,180 @@ import time
 import unittest
 from unittest import mock
 from urllib import request, error
+from urllib.parse import quote
+import wave
+
+_TEST_RUNTIME = tempfile.TemporaryDirectory(prefix="dsh-remote-tests-")
+TEST_RUNTIME = Path(_TEST_RUNTIME.name).resolve()
+os.environ["DSH_DATA_DIR"] = str(TEST_RUNTIME / "data")
+os.environ["DSH_CACHE_DIR"] = str(TEST_RUNTIME / "cache")
+os.environ["DSH_LOG_FILE"] = str(TEST_RUNTIME / "logs" / "bridge.log")
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "bridge"))
+import content
+import mdns
+import system
 import bridge
 import dshapi
 import dshstream
 import kimibackend
+import notifications
+import otpdelivery
 import qrcodegen
+import security
+import terminal
+import transfers
+import tray
+import udpdiscovery
+
+
+class SystemTests(unittest.TestCase):
+    def test_mdns_and_diagnostics_zip(self) -> None:
+        query = struct.pack(">HHHHHH", 1234, 0, 1, 0, 0, 0) + mdns._name(mdns.SERVICE) + struct.pack(">HH", 12, 1)
+        packet = mdns.response(query, "test.local", 8770, "127.0.0.1", "1.0")
+        self.assertIn(mdns._name(mdns.SERVICE), packet)
+        with tempfile.TemporaryDirectory() as directory:
+            log = Path(directory) / "bridge.log"
+            log.write_text("ok", encoding="utf-8")
+            data = system.diagnostics_zip({"ok": True}, [log], Path(directory) / "audit.jsonl")
+            import zipfile
+            with zipfile.ZipFile(io.BytesIO(data)) as archive:
+                self.assertEqual(archive.read("logs/bridge.log"), b"ok")
+
+    @unittest.skipUnless(os.name == "nt", "Windows tray")
+    def test_tray_start_stop(self) -> None:
+        icon = tray.TrayIcon("http://127.0.0.1:8770/pair")
+        icon.start()
+        self.assertTrue(icon.running)
+        icon.stop()
+        self.assertFalse(icon.running)
+
+
+class ContentTests(unittest.TestCase):
+    def test_templates_diff_and_stt_chunks(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            store = content.TemplateStore(Path(directory) / "templates.json")
+            item = store.add("测试", "hello")
+            store.delete(item["id"])
+        self.assertIn("-old", content.unified_diff("old\n", "new\n"))
+        sessions = content.SttSessions(lambda audio: "recognized" if audio else "")
+        first = sessions.accept("voice", b"chunk", False)
+        second = sessions.accept("voice", b"chunk", True)
+        self.assertEqual(first["done"], False)
+        self.assertEqual(first["delta"], "")
+        self.assertEqual(second["text"], "recognized")
+
+    def test_stt_sessions_accumulate_and_recognize_once(self) -> None:
+        calls = []
+        def recognizer(audio: bytes) -> str:
+            calls.append(audio)
+            return "OK"
+        sessions = content.SttSessions(recognizer)
+        sessions.accept("s", b"\x01\x02\x03\x04", False)
+        sessions.accept("s", b"\x05\x06\x07\x08", False)
+        result = sessions.accept("s", b"", True)
+        self.assertEqual(result["text"], "OK")
+        self.assertEqual(result["delta"], "OK")
+        self.assertEqual(len(calls), 1)
+        with wave.open(io.BytesIO(calls[0]), "rb") as handle:
+            self.assertEqual(handle.getframerate(), 16000)
+            self.assertEqual(handle.getnframes() * handle.getsampwidth(), 8)
+
+    @unittest.skipUnless(os.name == "nt", "Windows media APIs")
+    def test_pdf_and_tts_media(self) -> None:
+        self.assertTrue(content.export_pdf("# DSH Remote").startswith(b"%PDF"))
+        self.assertTrue(content.tts_wav("DSH Remote").startswith(b"RIFF"))
+
+
+class NotificationTests(unittest.TestCase):
+    def test_long_poll_receives_event(self) -> None:
+        events = notifications.Notifications()
+        timer = threading.Timer(.05, lambda: events.add("task_done", "完成", {"id": 1}))
+        timer.start()
+        result = events.read(0, 1)
+        timer.join()
+        self.assertEqual(result["items"][0]["title"], "完成")
+        self.assertEqual(result["pos"], 1)
+
+
+class SecurityTests(unittest.TestCase):
+    def test_device_roles_revoke_and_totp(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            store = security.SecurityStore(Path(directory), "admin-token")
+            self.assertEqual(store.authenticate("admin-token"), "admin")
+            device = store.create("Readonly phone", True)
+            self.assertEqual(store.authenticate(device["token"]), "readonly")
+            self.assertEqual(store.authenticate(store.create("Admin phone", False, admin=True)["token"]), "admin")
+            self.assertNotIn("sha256", store.devices()[0])
+            secret = store.set_totp(True, "JBSWY3DPEHPK3PXP")
+            self.assertEqual(store.totp_secret(), secret)
+            store.set_totp(False)
+            self.assertFalse(store.totp_secret())
+            store.revoke(device["id"])
+            self.assertFalse(store.authenticate(device["token"]))
+
+    def test_pairing_token_is_single_use_and_expires(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            store = security.SecurityStore(Path(directory), "admin-token")
+            pairing = store.create_pairing(60)
+            self.assertTrue(store.consume_pairing(pairing["token"]))
+            self.assertFalse(store.consume_pairing(pairing["token"]))
+            self.assertFalse(store.consume_pairing("not-a-token"))
+            expired = store.create_pairing(-1)
+            self.assertFalse(store.consume_pairing(expired["token"]))
+
+
+class TerminalTests(unittest.TestCase):
+    def test_multiple_sessions_resize_ansi_and_history(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            manager = terminal.TerminalManager(Path(directory))
+            try:
+                manager.start("cmd" if os.name == "nt" else "bash", "one")
+                manager.start("cmd" if os.name == "nt" else "bash", "two")
+                manager.get("one").write("echo DSH_TERMINAL_OK\x1b[31m\r\n" if os.name == "nt" else "printf 'DSH_TERMINAL_OK\\033[31m\\n'\n")
+                manager.get("one").resize(100, 40)
+                deadline = time.monotonic() + 5
+                while time.monotonic() < deadline:
+                    result = manager.get("one").read(0)
+                    if "DSH_TERMINAL_OK" in result["data"]:
+                        break
+                    time.sleep(.02)
+                self.assertIn("DSH_TERMINAL_OK", result["data"])
+                self.assertIn("\x1b[31m", result["data"])
+                self.assertEqual((result["cols"], result["rows"]), (100, 40))
+                self.assertEqual(len(manager.list()), 2)
+                self.assertEqual(len(manager.history("one")), 1)
+            finally:
+                manager.close_all()
+
+
+class TransferTests(unittest.TestCase):
+    def wait_done(self, queue, task_id):
+        deadline = time.monotonic() + 3
+        while time.monotonic() < deadline:
+            task = queue.get(task_id)
+            if task["status"] == "done":
+                return task
+            if task["status"] == "error":
+                self.fail(task["error"])
+            time.sleep(.01)
+        self.fail("Transfer timed out")
+
+    def test_upload_download_and_persistent_queue(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            queue = transfers.TransferQueue(root / "queue")
+            uploaded = queue.add_upload("手机.txt", "DSH_UPLOAD_OK".encode())
+            uploaded = self.wait_done(queue, uploaded["id"])
+            self.assertEqual(Path(uploaded["path"]).read_text(), "DSH_UPLOAD_OK")
+            source = root / "电脑.txt"
+            source.write_text("DSH_DOWNLOAD_OK", encoding="utf-8")
+            downloaded = queue.add_download(str(source))
+            downloaded = self.wait_done(queue, downloaded["id"])
+            self.assertEqual(queue.file(downloaded["id"]).read_text(), "DSH_DOWNLOAD_OK")
+            restored = transfers.TransferQueue(root / "queue")
+            self.assertEqual(len(restored.list()), 2)
+            self.assertTrue(all(task["status"] == "done" for task in restored.list()))
 
 
 class QrTests(unittest.TestCase):
@@ -39,11 +210,62 @@ class QrTests(unittest.TestCase):
 class DshApiTests(unittest.TestCase):
     def test_sessions_normalization(self) -> None:
         value = {"sessions": [{"sessionId": "session-123", "name": "Demo", "workingDirectory": "C:/work", "isPinned": True}]}
-        with mock.patch.object(dshapi, "rpc", return_value=value):
+        with mock.patch.object(dshapi, "rpc", return_value=value), \
+             mock.patch.object(dshapi, "_workspace_session_sets", return_value=None):
             rows = dshapi.sessions()
         self.assertEqual(rows[0]["id"], "session-123")
         self.assertEqual(rows[0]["title"], "Demo")
         self.assertTrue(rows[0]["pinned"])
+
+    def test_sessions_prefer_dsh_next_workspace_pin_and_archive_state(self) -> None:
+        value = {"items": [{"sessionId": "session-a"}, {"sessionId": "session-b"}]}
+        with mock.patch.object(dshapi, "rpc", return_value=value), \
+             mock.patch.object(dshapi, "_workspace_session_sets", return_value=({"session-b"}, {"session-a"})):
+            rows = dshapi.sessions()
+        self.assertEqual([row["id"] for row in rows], ["session-a", "session-b"])
+        self.assertTrue(rows[0]["pinned"])
+        self.assertFalse(rows[0]["archived"])
+        self.assertFalse(rows[1]["pinned"])
+        self.assertTrue(rows[1]["archived"])
+
+    def test_pin_and_archive_fall_back_to_dsh_next_workspace_rpcs(self) -> None:
+        missing = dshapi.DshError("DSH RPC HTTP 404", "not_found")
+        cases = [("pin", True, "workspace/pinSession"), ("pin", False, "workspace/unpinSession"),
+                 ("archive", True, "workspace/archiveSession"), ("archive", False, "workspace/unarchiveSession")]
+        for name, on, method in cases:
+            with self.subTest(method=method):
+                with mock.patch.object(dshapi, "_compat", side_effect=missing), \
+                     mock.patch.object(dshapi, "rpc", return_value={}) as rpc:
+                    getattr(dshapi, name)("session-123", on)
+                rpc.assert_called_once_with(method, {"request": {"sessionId": "session-123"}})
+
+    def test_pin_and_archive_use_legacy_rpc_when_available(self) -> None:
+        with mock.patch.object(dshapi, "rpc", return_value={"ok": True}) as rpc:
+            dshapi.pin("session-123", True)
+            dshapi.archive("session-123", False)
+        self.assertEqual(rpc.call_count, 2)
+        self.assertEqual(rpc.call_args_list[0], mock.call("session/pin", {"request": {"sessionId": "session-123", "pinned": True}}))
+        self.assertEqual(rpc.call_args_list[1], mock.call("session/archive", {"request": {"sessionId": "session-123", "archived": False}}))
+
+    def test_missing_pin_and_archive_are_structured_errors(self) -> None:
+        missing = dshapi.DshError("DSH RPC HTTP 404", "not_found")
+        for name in ("pin", "archive"):
+            with self.subTest(name=name):
+                with mock.patch.object(dshapi, "_compat", side_effect=missing), \
+                     mock.patch.object(dshapi, "rpc", side_effect=missing):
+                    with self.assertRaises(dshapi.DshError) as caught:
+                        getattr(dshapi, name)("session-123", True)
+                self.assertEqual(caught.exception.code, f"{name}_not_supported")
+                self.assertIn("not supported", str(caught.exception))
+
+    def test_pin_and_archive_do_not_hide_other_rpc_errors(self) -> None:
+        error = dshapi.DshError("cannot archive a running session", "rpc_error")
+        with mock.patch.object(dshapi, "_compat", side_effect=error), \
+             mock.patch.object(dshapi, "rpc") as rpc:
+            with self.assertRaises(dshapi.DshError) as caught:
+                dshapi.archive("session-123", True)
+        rpc.assert_not_called()
+        self.assertIs(caught.exception, error)
 
     def test_messages_content_blocks(self) -> None:
         value = {"events": [{"id": "m1", "role": "assistant", "content": [{"type": "text", "text": "hello"}], "seq": 2}]}
@@ -92,6 +314,111 @@ class DshApiTests(unittest.TestCase):
     def test_attachment_validation(self) -> None:
         with self.assertRaises(dshapi.DshError):
             dshapi.attachment_path("../secret")
+
+    def test_message_normalizes_image_and_file_attachments(self) -> None:
+        item = {"role": "user", "seq": 1, "content": [
+            {"type": "text", "text": "看这个"},
+            {"type": "image", "attachment": {"attachmentId": "sha256:aaaa", "mediaType": "image/jpeg", "bytes": 123}},
+            {"type": "file", "attachment": {"attachmentId": "sha256:bbbb", "name": "计算机基础.docx", "bytes": 99}},
+        ]}
+        row = dshapi._message(item, 0)
+        self.assertEqual(row["images"], ["sha256:aaaa"])
+        self.assertEqual(row["files"][0]["id"], "sha256:bbbb")
+        self.assertEqual(row["files"][0]["name"], "计算机基础.docx")
+        self.assertEqual(row["files"][0]["size"], 99)
+
+    def test_workspace_list_falls_back_to_next_rpc(self) -> None:
+        missing = dshapi.DshError("DSH RPC HTTP 404", "not_found")
+        with mock.patch.object(dshapi, "rpc", side_effect=[missing, {"entries": [], "truncated": False}]) as rpc:
+            value = dshapi.ws_list("session-123", "")
+        self.assertEqual(value["entries"], [])
+        self.assertEqual(rpc.call_args.args, ("workspaceFiles/list", {"workspaceFileScopeId": "session-123", "path": "."}))
+
+    def test_workspace_read_falls_back_to_next_rpc(self) -> None:
+        missing = dshapi.DshError("DSH RPC HTTP 404", "not_found")
+        with mock.patch.object(dshapi, "rpc", side_effect=[missing, {"text": "hello", "eof": True}]) as rpc:
+            value = dshapi.ws_read("session-123", "README.md")
+        self.assertEqual(value["text"], "hello")
+        self.assertEqual(rpc.call_args.args, ("workspaceFiles/read", {
+            "workspaceFileScopeId": "session-123", "path": "README.md", "range": {"offset": 1, "limit": 5000},
+        }))
+
+    def test_trajectory_falls_back_to_event_records(self) -> None:
+        missing = dshapi.DshError("DSH RPC HTTP 404", "not_found")
+        records = [{"event": {"type": "turn/start", "seq": 1}}, {"event": {"type": "turn/end", "seq": 2}}]
+        with mock.patch.object(dshapi, "rpc", side_effect=[missing, {"records": records}]) as rpc:
+            self.assertEqual(dshapi.trajectory("session-123", 2), records)
+        self.assertEqual(rpc.call_args.args[0], "session/events")
+        self.assertEqual(rpc.call_args.args[1]["request"]["maxMessages"], 2)
+
+    def test_generated_files_reports_unsupported(self) -> None:
+        with mock.patch.object(dshapi, "rpc", side_effect=dshapi.DshError("DSH RPC HTTP 404", "not_found")):
+            with self.assertRaises(dshapi.DshError) as caught:
+                dshapi.generated_files("session-123")
+        self.assertEqual(caught.exception.code, "generated_not_supported")
+
+
+class KeyboardTests(unittest.TestCase):
+    def type_text(self, text: str) -> mock.Mock:
+        with mock.patch.object(bridge.os, "name", "nt"), mock.patch.object(bridge.ctypes, "windll", create=True) as windll:
+            windll.user32.VkKeyScanW.side_effect = lambda char: char if char <= 0x7F else -1
+            bridge.keyboard_action({"action": "type", "text": text})
+            return windll.user32
+
+    def test_empty_and_ascii_input(self) -> None:
+        user32 = self.type_text("")
+        user32.SendInput.assert_not_called()
+        user32 = self.type_text("Az!")
+        self.assertEqual(user32.keybd_event.call_count, 6)
+        user32.SendInput.assert_not_called()
+
+    def test_unicode_input_including_surrogate_pair(self) -> None:
+        user32 = self.type_text("中文😀")
+        self.assertEqual(user32.SendInput.call_count, 4)
+        self.assertNotIn("ULONG_PTR", str(user32.SendInput.call_args))
+
+    def test_paste_shortcut_sets_clipboard(self) -> None:
+        with mock.patch.object(bridge.os, "name", "nt"), mock.patch.object(bridge.ctypes, "windll", create=True) as windll, \
+             mock.patch.object(bridge.CLIPBOARD, "set") as set_clipboard:
+            bridge.keyboard_action({"action": "paste", "text": "DSH_PASTE_OK"})
+        set_clipboard.assert_called_once_with("DSH_PASTE_OK")
+        self.assertEqual(windll.user32.keybd_event.call_count, 4)
+
+    def test_mouse_drag(self) -> None:
+        with mock.patch.object(bridge.os, "name", "nt"), mock.patch.object(bridge.ctypes, "windll", create=True) as windll:
+            bridge.mouse_action({"action": "drag", "points": [[1, 2], [3, 4]]})
+        self.assertEqual(windll.user32.SetCursorPos.call_count, 2)
+        self.assertEqual(windll.user32.mouse_event.call_count, 2)
+
+
+class CameraProviderTests(unittest.TestCase):
+    def test_camera_output_supports_create_write_and_truncate(self) -> None:
+        source = (Path(__file__).resolve().parents[1] / "android" / "java" / "com" / "dsh" / "remote" / "CameraProvider.java").read_text(encoding="utf-8")
+        self.assertIn('if ("w".equals(mode) || "wt".equals(mode)) return ParcelFileDescriptor.MODE_WRITE_ONLY | ParcelFileDescriptor.MODE_CREATE | ParcelFileDescriptor.MODE_TRUNCATE;', source)
+        self.assertIn('if ("rwt".equals(mode)) return ParcelFileDescriptor.MODE_READ_WRITE | ParcelFileDescriptor.MODE_CREATE | ParcelFileDescriptor.MODE_TRUNCATE;', source)
+        self.assertIn("ParcelFileDescriptor.open(resolve(uri), modeToMode(mode))", source)
+
+
+class ReleaseTests(unittest.TestCase):
+    def test_versions_and_artifact_hashes_match(self) -> None:
+        root = Path(__file__).resolve().parents[1]
+        records = dict(line.split("=", 1) for line in (root / "VERSION.txt").read_text(encoding="utf-8").splitlines()[1:] if "=" in line)
+        version = (root / "VERSION.txt").read_text(encoding="utf-8").splitlines()[0].strip()
+        manifest = (root / "android" / "AndroidManifest.xml").read_text(encoding="utf-8")
+        harmony = (root / "harmony" / "AppScope" / "app.json5").read_text(encoding="utf-8")
+        cargo = (root / "rust" / "Cargo.toml").read_text(encoding="utf-8")
+        self.assertIn(f'versionName="{version}"', manifest)
+        self.assertIn('versionCode="118"', manifest)
+        self.assertIn(f"versionName: '{version}'", harmony)
+        self.assertIn("versionCode: 300113", harmony)
+        self.assertIn(f'version = "{version}"', cargo)
+        artifacts = {
+            "APK_SHA256": root / "DSHRemote-debug.apk",
+            "NATIVE_SHA256": root / "native" / "dsh-remote-native.exe",
+            "HAP_SHA256": root / "harmony" / "DSHRemote-unsigned.hap",
+        }
+        for key, path in artifacts.items():
+            self.assertEqual(records[key], hashlib.sha256(path.read_bytes()).hexdigest(), key)
 
 
 class ScreenshotTests(unittest.TestCase):
@@ -155,6 +482,16 @@ class CacheTests(unittest.TestCase):
         time.sleep(.02)
         self.assertEqual(self.cache.get("key", .01, fetch), 2)
 
+    def test_low_monotonic_clock_does_not_block_first_fetch(self) -> None:
+        with mock.patch.object(bridge.time, "monotonic", return_value=89.0):
+            self.assertEqual(self.cache.get("key", 10, lambda: "fresh"), "fresh")
+            self.assertEqual(self.cache.get("key", 10, lambda: "unused"), "fresh")
+
+    def test_cache_and_log_paths_are_isolated(self) -> None:
+        self.assertTrue(bridge.CENTRAL_TOKEN_DIR.is_relative_to(TEST_RUNTIME))
+        self.assertTrue(bridge.CACHE_DIR.is_relative_to(TEST_RUNTIME))
+        self.assertTrue(Path(os.environ["DSH_LOG_FILE"]).is_relative_to(TEST_RUNTIME))
+
     def test_stale_on_failure(self) -> None:
         cache = self.cache
         cache.values["key"] = (time.monotonic() - 10, "old")
@@ -199,6 +536,7 @@ class BridgeIntegrationTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
         bridge.TOKEN = "0123456789abcdef"
+        bridge.SECURITY.master_token = bridge.TOKEN
         bridge.CACHE = bridge.RpcCache()
         bridge.LIMITER = bridge.RateLimiter()
         cls.server = bridge.BridgeServer(("127.0.0.1", 0), bridge.Handler)
@@ -238,6 +576,26 @@ class BridgeIntegrationTests(unittest.TestCase):
         self.assertTrue(body["ok"])
         self.assertEqual(self.call("/api/ping", token="bad")[0], 401)
 
+    def test_valid_token_survives_failed_auth_lockout(self) -> None:
+        for _ in range(5):
+            self.assertEqual(self.call("/api/ping", token="bad")[0], 401)
+        self.assertEqual(self.call("/api/ping", token="bad")[0], 429)
+        # The IP lockout must not take down an already-authenticated device.
+        self.assertEqual(self.call("/api/ping")[0], 200)
+
+    def test_valid_totp_token_survives_failed_auth_lockout(self) -> None:
+        bridge.SECURITY.set_totp(True, "JBSWY3DPEHPK3PXP")
+        try:
+            for _ in range(5):
+                self.assertEqual(self.call("/api/ping", token="bad")[0], 401)
+            self.assertEqual(self.call("/api/ping", token="bad")[0], 429)
+            req = request.Request(f"http://127.0.0.1:{self.port}/api/ping",
+                                  headers={"X-Bridge-Token": bridge.TOKEN, "X-Bridge-OTP": bridge._totp("JBSWY3DPEHPK3PXP")})
+            with request.urlopen(req, timeout=5) as response:
+                self.assertEqual(response.status, 200)
+        finally:
+            bridge.SECURITY.set_totp(False)
+
     def test_sessions_history_and_invalidation(self) -> None:
         session = {"id": "session-123", "title": "Demo", "cwd": "C:/work", "running": False,
                    "updatedAt": 1, "model": "m", "permission": "p", "pinned": False, "archived": False}
@@ -264,10 +622,206 @@ class BridgeIntegrationTests(unittest.TestCase):
         payload = json.loads(body["payload"])
         self.assertEqual(payload["type"], "dsh-remote-pair")
 
+    def test_pairing_token_is_one_time_and_exchanges_for_admin_device(self) -> None:
+        status, body = self.call("/pair?data=1")
+        self.assertEqual(status, 200)
+        pairing = body["token"]
+        self.assertNotEqual(pairing, bridge.TOKEN)
+        self.assertTrue(body["oneTime"])
+        # a pairing token is not a regular credential
+        self.assertEqual(self.call("/api/ping", token=pairing)[0], 401)
+        status, exchanged = self.call("/api/pair/exchange", {"name": "Test phone", "platform": "android"}, token=pairing)
+        self.assertEqual(status, 200)
+        self.assertTrue(exchanged["ok"])
+        device_token = exchanged["token"]
+        self.assertEqual(self.call("/api/ping", token=device_token)[0], 200)
+        # paired devices keep the admin capabilities the old master-token QR had
+        self.assertEqual(self.call("/api/devices", token=device_token)[0], 200)
+        # ... and the one-time token is dead once exchanged
+        self.assertEqual(self.call("/api/pair/exchange", {"name": "again"}, token=pairing)[0], 401)
+
+    def test_udp_discovery_announces_mac_and_one_time_token(self) -> None:
+        pick = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        pick.bind(("127.0.0.1", 0))
+        port = pick.getsockname()[1]
+        pick.close()
+        endpoint = {"url": "http://192.0.2.3:8770", "type": "lan", "ip": "192.0.2.3",
+                    "mac": "02:11:22:33:44:55", "prefix": 24}
+        with mock.patch.object(bridge, "local_endpoints", return_value=[endpoint]):
+            discovery = udpdiscovery.UdpDiscovery(port, lambda sender: bridge._udp_announce(sender),
+                                                   allow=bridge._lan_source_allowed)
+            discovery.start()
+            probe = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            try:
+                probe.settimeout(3)
+                payload, private = udpdiscovery.make_probe()
+                probe.sendto(json.dumps(payload).encode(), ("127.0.0.1", port))
+                raw = json.loads(probe.recvfrom(4096)[0])
+                first = udpdiscovery.open_announce(raw, private)
+                time.sleep(0.6)  # per-source probe throttle
+                payload, private = udpdiscovery.make_probe()
+                probe.sendto(json.dumps(payload).encode(), ("127.0.0.1", port))
+                raw2 = json.loads(probe.recvfrom(4096)[0])
+                second = udpdiscovery.open_announce(raw2, private)
+            finally:
+                discovery.stop()
+                probe.close()
+        self.assertIsNotNone(first)
+        self.assertEqual(first["type"], "dsh-remote-announce")
+        self.assertEqual(first["name"], socket.gethostname())
+        self.assertEqual(first["mac"], "02:11:22:33:44:55")
+        self.assertNotEqual(first["token"], bridge.TOKEN)
+        self.assertNotEqual(first["token"], second["token"])
+        # the MAC and token never travel in clear text on the wire
+        wire = json.dumps(raw)
+        self.assertNotIn("mac", raw)
+        self.assertNotIn("02:11:22:33:44:55", wire)
+        self.assertNotIn(first["token"], wire)
+        status, exchanged = self.call("/api/pair/exchange", {"name": "UDP phone"}, token=first["token"])
+        self.assertEqual(status, 200)
+        self.assertTrue(exchanged["token"])
+        self.assertEqual(self.call("/api/pair/exchange", {"name": "replay"}, token=first["token"])[0], 401)
+
+    def test_udp_discovery_is_lan_only(self) -> None:
+        self.assertFalse(bridge._lan_source_allowed("8.8.8.8"))
+        with mock.patch.object(bridge, "local_endpoints", return_value=[
+                {"url": "http://192.0.2.3:8770", "type": "lan", "ip": "192.0.2.3", "prefix": 24,
+                 "mac": "02:11:22:33:44:55"}]):
+            self.assertTrue(bridge._lan_source_allowed("192.0.2.5"))
+            self.assertFalse(bridge._lan_source_allowed("10.0.0.9"))
+
+    def test_udp_discovery_survives_oversized_datagram(self) -> None:
+        pick = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        pick.bind(("127.0.0.1", 0))
+        port = pick.getsockname()[1]
+        pick.close()
+        endpoint = {"url": "http://192.0.2.3:8770", "type": "lan", "ip": "192.0.2.3",
+                    "mac": "02:11:22:33:44:55", "prefix": 24}
+        with mock.patch.object(bridge, "local_endpoints", return_value=[endpoint]):
+            discovery = udpdiscovery.UdpDiscovery(port, lambda sender: bridge._udp_announce(sender))
+            discovery.start()
+            probe = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            try:
+                probe.settimeout(3)
+                # Windows raises WSAEMSGSIZE for this; the receive loop must
+                # swallow the error (with a short back-off) and keep serving.
+                probe.sendto(b"{" + b"x" * 20000, ("127.0.0.1", port))
+                time.sleep(0.2)
+                payload, private = udpdiscovery.make_probe()
+                probe.sendto(json.dumps(payload).encode(), ("127.0.0.1", port))
+                raw = json.loads(probe.recvfrom(4096)[0])
+                announced = udpdiscovery.open_announce(raw, private)
+            finally:
+                discovery.stop()
+                probe.close()
+        self.assertIsNotNone(announced)
+        self.assertEqual(announced["type"], "dsh-remote-announce")
+
+    def test_username_password_login_and_logout_revokes_token(self) -> None:
+        status, body = self.call("/api/auth/password", {"username": "alice", "password": "correct horse battery"})
+        self.assertEqual(status, 200)
+        account = bridge.SECURITY.data["account"]
+        self.assertEqual(account["username"], "alice")
+        self.assertNotIn("correct horse battery", json.dumps(account))
+        self.assertEqual(self.call("/api/auth/login", {"username": "alice", "password": "wrong"})[0], 401)
+        status, login = self.call("/api/auth/login", {"username": "alice", "password": "correct horse battery"})
+        self.assertEqual(status, 200)
+        token = login["token"]
+        self.assertEqual(self.call("/api/ping", token=token)[0], 200)
+        self.assertEqual(self.call("/api/auth/logout", {}, token=token)[0], 200)
+        self.assertEqual(self.call("/api/ping", token=token)[0], 401)
+
+    def test_verification_code_login_is_single_use(self) -> None:
+        sent: dict[str, str] = {}
+        with mock.patch.dict(os.environ, {"DSH_AUTH_TARGETS": "+15550001234"}), \
+             mock.patch.object(otpdelivery, "send_code", side_effect=lambda channel, target, code: sent.update(
+                channel=channel, target=target, code=code)) as sender:
+            status, body = self.call("/api/auth/code", {"channel": "sms", "target": "+15550001234"})
+        self.assertEqual(status, 200)
+        self.assertTrue(body["sent"])
+        sender.assert_called_once()
+        self.assertEqual(sent["target"], "+15550001234")
+        status, login = self.call("/api/auth/login", {"target": "+15550001234", "code": sent["code"]})
+        self.assertEqual(status, 200)
+        self.assertTrue(login["token"])
+        # a verification code can only be used once
+        self.assertEqual(self.call("/api/auth/login", {"target": "+15550001234", "code": sent["code"]})[0], 401)
+
+    def test_tunnel_response_strips_mac(self) -> None:
+        endpoints = [{"url": "http://192.0.2.3:8770", "type": "lan", "ip": "192.0.2.3",
+                      "mac": "02:11:22:33:44:55", "prefix": 24}]
+        handler = object.__new__(bridge.Handler)
+        handler.client_address = ("127.0.0.1", 12345)
+        handler.headers = {"Host": "demo.trycloudflare.com", "CF-Connecting-IP": "203.0.113.10"}
+        with mock.patch.object(bridge, "TUNNEL_HOST", "demo.trycloudflare.com"), \
+             mock.patch.object(bridge, "local_endpoints", return_value=endpoints):
+            visible = handler.visible_endpoints()
+            self.assertNotIn("mac", visible[0])
+            handler.headers = {"Host": "192.0.2.3:8770"}
+            # loopback is not a direct LAN client either
+            self.assertNotIn("mac", handler.visible_endpoints()[0])
+            handler.client_address = ("192.0.2.5", 4567)
+            self.assertEqual(handler.visible_endpoints()[0]["mac"], "02:11:22:33:44:55")
+
     def test_path_traversal_rejected(self) -> None:
         with tempfile.TemporaryDirectory() as root:
             status, body = self.call(f"/api/files/raw?root={root}&path=../outside.txt")
         self.assertIn(status, (403, 404))
+
+    def test_file_routes_are_confined_to_server_roots(self) -> None:
+        # Not under %TEMP%: on Windows that is inside AppData, which is on the
+        # sensitive-path blacklist, so a mocked "allowed" root there is refused.
+        with tempfile.TemporaryDirectory(dir=Path(__file__).resolve().parents[1]) as directory:
+            root = Path(directory).resolve()
+            inside = root / "inside.txt"
+            inside.write_text("ok", encoding="utf-8")
+            outside = root.parent / "outside-allowed-roots.txt"
+            outside.write_text("no", encoding="utf-8")
+            try:
+                with mock.patch.object(bridge, "allowed_file_roots", return_value=[root]):
+                    self.assertEqual(self.call("/api/files/stat?path=" + quote(str(inside)))[0], 200)
+                    self.assertEqual(self.call("/api/files/stat?path=" + quote(str(outside)))[0], 403)
+                    self.assertEqual(self.call("/api/files/raw?path=" + quote(str(outside)))[0], 403)
+                    status, _ = self.call("/api/transfers", {"direction": "download", "path": str(outside)})
+                    self.assertEqual(status, 403)
+            finally:
+                outside.unlink(missing_ok=True)
+
+    def test_file_roots_are_default_deny(self) -> None:
+        with mock.patch.dict(os.environ, {"DSH_FILE_ROOTS": ""}):
+            bridge._FILE_ROOTS_CACHE.pop("", None)
+            self.assertEqual(bridge.allowed_file_roots(), [])
+            with tempfile.TemporaryDirectory() as directory:
+                sample = Path(directory) / "secret.txt"
+                sample.write_text("no", encoding="utf-8")
+                self.assertEqual(self.call("/api/files/stat?path=" + quote(str(sample)))[0], 403)
+                self.assertEqual(self.call("/api/files/raw?path=" + quote(str(sample)))[0], 403)
+            bridge._FILE_ROOTS_CACHE.pop("", None)
+        # An operator-provided absolute directory is still honoured.
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            with mock.patch.dict(os.environ, {"DSH_FILE_ROOTS": str(root)}):
+                bridge._FILE_ROOTS_CACHE.pop(str(root), None)
+                self.assertEqual(bridge.allowed_file_roots(), [root])
+            bridge._FILE_ROOTS_CACHE.pop(str(root), None)
+
+    def test_sensitive_paths_are_blocked(self) -> None:
+        home = Path.home()
+        for path in (home / ".aws" / "credentials", home / ".kube" / "config", home / ".netrc",
+                     home / ".git-credentials", home / ".npmrc",
+                     home / ".ssh" / "id_rsa", home / ".dsh" / "bridge-token.txt"):
+            with self.subTest(path=str(path)):
+                self.assertTrue(bridge._is_sensitive_path(path))
+        self.assertFalse(bridge._is_sensitive_path(home / "dsh-remote" / "README.md"))
+
+    def test_request_id_rejects_path_characters(self) -> None:
+        with mock.patch.object(dshapi, "state", return_value={"running": False}), \
+             mock.patch.object(dshapi, "prompt", return_value=True) as prompt:
+            for bad in ["../../evil", "a/b", "a\\\\b", "a b"]:
+                status, body = self.call("/api/dsh/send", {"sid": "session-123", "text": "hi",
+                                                            "requestId": bad, "mode": "auto"})
+                self.assertEqual(status, 400)
+            prompt.assert_not_called()
 
     def test_apk_range(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
@@ -337,6 +891,38 @@ class BridgeIntegrationTests(unittest.TestCase):
         self.assertIn("中文终端输出", shell.buf)
         self.assertNotIn("�", shell.buf)
 
+    def test_terminal_reads_small_output_before_process_exit(self) -> None:
+        shell = bridge._Shell()
+        process = subprocess.Popen([
+            sys.executable, "-u", "-c", "import time; print('DSH_SMALL_OK', flush=True); time.sleep(5)",
+        ], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        reader = threading.Thread(target=shell._reader, args=(process,), daemon=True)
+        reader.start()
+        try:
+            deadline = time.monotonic() + 2
+            result = shell.read(0)
+            while "DSH_SMALL_OK" not in result["data"] and time.monotonic() < deadline:
+                time.sleep(.02)
+                result = shell.read(0)
+            self.assertIn("DSH_SMALL_OK", result["data"])
+            self.assertGreater(result["pos"], 0)
+            self.assertIsNone(process.poll())
+        finally:
+            process.kill()
+            process.wait(timeout=2)
+            reader.join(timeout=2)
+            if process.stdin:
+                process.stdin.close()
+            if process.stdout:
+                process.stdout.close()
+
+    def test_generated_unsupported_is_not_reported_as_busy(self) -> None:
+        error = dshapi.DshError("Generated files are not supported by this DSH version", "generated_not_supported")
+        with mock.patch.object(dshapi, "generated_files", side_effect=error):
+            status, body = self.call("/api/dsh/generated?sid=session-123&refresh=1")
+        self.assertEqual(status, 400)
+        self.assertEqual(body["error"], "generated_not_supported")
+
     def test_explicit_backend_registry_overrides_prefix(self) -> None:
         bridge._register_backend("session_shared", "dsh")
         self.assertEqual(bridge._backend("session_shared"), "dsh")
@@ -347,6 +933,37 @@ class BridgeIntegrationTests(unittest.TestCase):
         status, body = self.call("/api/dsh/pin", {"sid": "session_abc", "on": True})
         self.assertEqual(status, 400)
         self.assertEqual(body["error"], "pin_not_supported")
+
+    def test_dsh_pin_and_archive_dispatch_to_dshapi(self) -> None:
+        with mock.patch.object(dshapi, "pin", return_value={}) as pin, \
+             mock.patch.object(dshapi, "archive", return_value={}) as archive:
+            self.assertEqual(self.call("/api/dsh/pin", {"sid": "session-123", "on": True}), (200, {"ok": True}))
+            self.assertEqual(self.call("/api/dsh/archive", {"sid": "session-123", "on": False}), (200, {"ok": True}))
+        pin.assert_called_once_with("session-123", True)
+        archive.assert_called_once_with("session-123", False)
+
+    def test_archive_not_supported_is_structured(self) -> None:
+        error = dshapi.DshError("Session archive is not supported by this DSH version", "archive_not_supported")
+        with mock.patch.object(dshapi, "archive", side_effect=error):
+            status, body = self.call("/api/dsh/archive", {"sid": "session-123", "on": True})
+        self.assertEqual(status, 400)
+        self.assertEqual(body["error"], "archive_not_supported")
+        self.assertIn("not supported", body["message"])
+
+    def test_readonly_device_and_revoke(self) -> None:
+        status, body = self.call("/api/devices", {"name": "Readonly", "readonly": True})
+        self.assertEqual(status, 201)
+        token = body["device"]["token"]
+        self.assertEqual(self.call("/api/ping", token=token)[0], 200)
+        self.assertEqual(self.call("/api/clipboard", {"text": "denied"}, token=token), (403, {"ok": False, "error": "read_only"}))
+        self.assertEqual(self.call("/api/devices/revoke", {"id": body["device"]["id"]})[0], 200)
+        self.assertEqual(self.call("/api/ping", token=token)[0], 401)
+
+    def test_power_requires_confirmation(self) -> None:
+        with mock.patch.object(bridge, "power_action") as action:
+            self.assertEqual(self.call("/api/power", {"action": "lock"})[0], 400)
+            self.assertEqual(self.call("/api/power", {"action": "lock", "confirm": True})[0], 200)
+        action.assert_called_once_with("lock")
 
     def test_metrics(self) -> None:
         self.call("/api/ping")
@@ -367,6 +984,204 @@ class BridgeIntegrationTests(unittest.TestCase):
                 if line: lines.append(line)
             self.assertTrue(any('"delta"' in line for line in lines))
         connection.close()
+
+    def assert_sse_disconnects(self, sid: str, effect) -> None:
+        connection = http.client.HTTPConnection("127.0.0.1", self.port, timeout=2)
+        metrics = bridge.Metrics()
+        try:
+            with mock.patch.object(bridge, "METRICS", metrics), mock.patch.object(dshstream, "follow", side_effect=effect):
+                connection.request("GET", f"/api/dsh/stream?sid={sid}", headers={"X-Bridge-Token": bridge.TOKEN})
+                response = connection.getresponse()
+                self.assertEqual(response.status, 200)
+                payload = response.read().decode("utf-8")
+        finally:
+            connection.close()
+        lines = [line for line in payload.splitlines() if line]
+        self.assertEqual(len(lines), 1)
+        self.assertEqual(json.loads(lines[0].removeprefix("data: ")), {"type": "error", "error": "dsh_stream_disconnected"})
+        self.assertNotIn(": keep-alive", payload)
+        with bridge._STREAMS_LOCK:
+            self.assertNotIn(sid, bridge._STREAMS)
+        self.assertEqual(metrics.counters["sse_connections_active"], 0)
+
+    def test_sse_eof_writes_error_and_closes(self) -> None:
+        self.assert_sse_disconnects("session-eof", lambda *_: iter(()))
+
+    def test_sse_reader_error_writes_error_and_closes(self) -> None:
+        self.assert_sse_disconnects("session-error", RuntimeError("read failed"))
+
+    def test_sse_passes_and_sets_stop_event_for_follow(self) -> None:
+        captured = []
+
+        def frames(sid, stop=None):
+            captured.append(stop)
+            yield {"type": "delta", "text": "hello", "seq": 1}
+
+        connection = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
+        with mock.patch.object(dshstream, "follow", side_effect=frames):
+            connection.request("GET", "/api/dsh/stream?sid=session-stop-event", headers={"X-Bridge-Token": bridge.TOKEN})
+            response = connection.getresponse()
+            self.assertEqual(response.status, 200)
+            payload = response.read().decode("utf-8")
+        connection.close()
+        self.assertIn('"delta"', payload)
+        self.assertEqual(len(captured), 1)
+        self.assertIsInstance(captured[0], threading.Event)
+        self.assertTrue(captured[0].is_set())
+        self.assertNotIn("session-stop-event", bridge._STREAMS)
+        self.assertNotIn(id(captured[0]), bridge._STREAM_READERS)
+
+    def test_stop_all_streams_signals_readers(self) -> None:
+        stop = threading.Event()
+        finished = threading.Event()
+
+        def reader() -> None:
+            stop.wait(5)
+            finished.set()
+
+        thread = threading.Thread(target=reader, daemon=True)
+        thread.start()
+        with bridge._STREAMS_LOCK:
+            bridge._STREAMS["session-shutdown"] = stop
+            bridge._STREAM_READERS[id(stop)] = thread
+        try:
+            bridge._stop_all_streams()
+        finally:
+            with bridge._STREAMS_LOCK:
+                bridge._STREAMS.pop("session-shutdown", None)
+                bridge._STREAM_READERS.pop(id(stop), None)
+        self.assertTrue(finished.is_set())
+        thread.join(timeout=2)
+        self.assertFalse(thread.is_alive())
+
+    def test_sse_client_disconnect_stops_blocked_follow(self) -> None:
+        started = threading.Event()
+        closed = threading.Event()
+
+        def frames(sid, stop=None):
+            started.set()
+            try:
+                stop.wait(10)
+            finally:
+                closed.set()
+            if False:
+                yield {}
+
+        connection = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
+        with mock.patch.object(dshstream, "follow", side_effect=frames):
+            connection.request("GET", "/api/dsh/stream?sid=session-idle-disconnect", headers={"X-Bridge-Token": bridge.TOKEN})
+            response = connection.getresponse()
+            self.assertEqual(response.status, 200)
+            self.assertTrue(started.wait(3))
+            response.close()
+            connection.close()
+            self.assertTrue(closed.wait(5), "SSE reader did not stop after the client disconnected")
+        self.assertNotIn("session-idle-disconnect", bridge._STREAMS)
+
+
+class DshStreamFrameTests(unittest.TestCase):
+    def test_seq_is_connection_local_and_monotonic(self) -> None:
+        frames = [
+            dshstream._frame({"type": "assistant-stream", "frame": {"type": "start"}}, 1),
+            dshstream._frame({"type": "event", "seq": 900, "event": {"type": "session/state", "seq": 900, "data": {}}}, 2),
+            dshstream._frame({"type": "assistant-stream", "frame": {"type": "chunk", "chunk": {"type": "text/delta", "text": "hi"}}}, 3),
+        ]
+        self.assertEqual([frame["seq"] for frame in frames], [1, 2, 3])
+        self.assertEqual(frames[2]["text"], "hi")
+
+    def test_native_transport_error_preserves_structured_details(self) -> None:
+        message = {"type": "error", "error": {"error": "upstream failed", "code": "session_expired"}}
+        with mock.patch.object(dshapi, "discover_authority", return_value=("127.0.0.1", 1234)), \
+             mock.patch.object(dshapi, "_auth_cookie", return_value="test-cookie"), \
+             mock.patch.object(dshstream, "native_events", return_value=iter([message])):
+            with self.assertRaises(dshapi.DshError) as caught:
+                list(dshstream._follow_native("session-123"))
+        self.assertEqual(str(caught.exception), "upstream failed")
+        self.assertEqual(caught.exception.code, "session_expired")
+
+    def test_native_nested_item_error_is_not_a_transport_error(self) -> None:
+        messages = [
+            {"type": "item", "value": {"type": "error", "data": {"message": "recoverable item error", "code": "item_failed"}}},
+            {"type": "item", "value": {"type": "text", "data": {"text": "still running"}}},
+        ]
+        with mock.patch.object(dshapi, "discover_authority", return_value=("127.0.0.1", 1234)), \
+             mock.patch.object(dshapi, "_auth_cookie", return_value="test-cookie"), \
+             mock.patch.object(dshstream, "native_events", return_value=iter(messages)):
+            frames = list(dshstream._follow_native("session-123"))
+        self.assertEqual(frames, [
+            {"type": "error", "error": "recoverable item error", "seq": 1},
+            {"type": "delta", "text": "still running", "seq": 2},
+        ])
+
+    def test_native_stream_stops_blocked_child_when_signalled(self) -> None:
+        spawned: list[subprocess.Popen] = []
+        real_popen = subprocess.Popen
+
+        def fake_popen(argv, **kwargs):
+            process = real_popen([sys.executable, "-c", "import time; time.sleep(60)"], **kwargs)
+            spawned.append(process)
+            return process
+
+        stop = threading.Event()
+        consumer = threading.Thread(target=lambda: list(dshstream.native_events(
+            "session-stop", "dsh", "cookie", "http://127.0.0.1:1", stop)), daemon=True)
+        with mock.patch.object(dshstream.subprocess, "Popen", side_effect=fake_popen):
+            consumer.start()
+            deadline = time.monotonic() + 5
+            while not spawned and time.monotonic() < deadline:
+                time.sleep(0.02)
+            self.assertTrue(spawned, "native_events did not spawn the child")
+            process = spawned[0]
+            self.assertIsNone(process.poll())
+            stop.set()
+            consumer.join(timeout=5)
+        self.assertFalse(consumer.is_alive(), "native_events ignored stop while blocked on stdout")
+        self.assertIsNotNone(process.poll(), "native child survived the stop signal")
+        if process.stdout is not None:
+            process.stdout.close()
+
+    def test_native_events_do_not_spawn_after_stop(self) -> None:
+        stop = threading.Event()
+        stop.set()
+        with mock.patch.object(dshstream.subprocess, "Popen") as popen:
+            self.assertEqual(list(dshstream.native_events("s", "dsh", "c", "o", stop)), [])
+        popen.assert_not_called()
+
+    def test_follow_threads_stop_event_to_native_transport(self) -> None:
+        stop = threading.Event()
+        with mock.patch.object(dshstream, "native_available", return_value=True), \
+             mock.patch.object(dshstream, "_follow_native", return_value=iter([])) as native:
+            list(dshstream.follow("session-123", stop))
+        native.assert_called_once_with("session-123", stop)
+
+    def test_workspace_snapshot_reads_baseline_pin_and_archive_sets(self) -> None:
+        import types as _types
+        client, server = socket.socketpair()
+        baseline = {"type": "item", "streamId": "stream-1", "value": {
+            "type": "baseline", "value": {"items": [], "archivedSessionIds": ["session-b"], "pinnedSessionIds": ["session-a"]}}}
+        payload = json.dumps(baseline).encode("utf-8")
+        header = bytes([0x81, len(payload)]) if len(payload) < 126 else bytes([0x81, 126]) + struct.pack(">H", len(payload))
+        server.sendall(header + payload)
+        try:
+            with mock.patch.object(dshapi, "discover_authority", return_value=("127.0.0.1", 1)), \
+                 mock.patch.object(dshstream, "_websocket", return_value=client), \
+                 mock.patch.object(dshstream.uuid, "uuid4", return_value=_types.SimpleNamespace(hex="stream-1")):
+                snapshot = dshstream.workspace_snapshot()
+            self.assertEqual(snapshot, {"archived": ["session-b"], "pinned": ["session-a"]})
+            server.settimeout(2)
+            request_frames = server.recv(65536)
+            length = request_frames[1] & 0x7F
+            offset = 2
+            if length == 126:
+                length = struct.unpack(">H", request_frames[2:4])[0]
+                offset = 4
+            mask = request_frames[offset:offset + 4]
+            body = request_frames[offset + 4:offset + 4 + length]
+            opened = bytes(byte ^ mask[index % 4] for index, byte in enumerate(body))
+            self.assertIn(b"workspace/follow", opened)
+        finally:
+            server.close()
+            client.close()
 
 
 if __name__ == "__main__":

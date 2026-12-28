@@ -18,11 +18,13 @@ from pathlib import Path
 import queue
 import re
 import secrets
+import select
 import signal
 import socket
 import struct
 import subprocess
 import sys
+import system
 import tempfile
 import threading
 import time
@@ -35,18 +37,33 @@ from typing import Any, Callable
 from urllib.parse import parse_qs, quote, urlparse
 import uuid
 
+import clipboard
+import audio
+import content
 import dshapi
 import dshstream
 import kimibackend
+import mdns
+import netinfo
+import notifications
+import otpdelivery
+import phonecontrol
 import qrcodegen
+import security
+import terminal
+import transfers
+import tray
+import udpdiscovery
+import windowmgr
+import webclient
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent
 PORT = int(os.environ.get("DSH_BRIDGE_PORT", "8770"))
-CENTRAL_TOKEN_DIR = Path(os.environ.get("LOCALAPPDATA", str(Path.home() / "AppData" / "Local"))) / "DSH-Remote"
+CENTRAL_TOKEN_DIR = Path(os.environ["DSH_DATA_DIR"]) if os.environ.get("DSH_DATA_DIR") else Path(os.environ.get("LOCALAPPDATA", str(Path.home() / "AppData" / "Local"))) / "DSH-Remote"
 CENTRAL_TOKEN_FILE = CENTRAL_TOKEN_DIR / "bridge-token.txt"
 TOKEN_FILE = HERE / "bridge-token.txt"
-CACHE_DIR = CENTRAL_TOKEN_DIR / "rpc-cache"
+CACHE_DIR = Path(os.environ["DSH_CACHE_DIR"]) if os.environ.get("DSH_CACHE_DIR") else CENTRAL_TOKEN_DIR / "rpc-cache"
 NSUDO = HERE / "NSudo.exe"
 SHOT = HERE / "screen.jpg"
 APK = ROOT / "android" / "DSHRemote-debug.apk"
@@ -54,6 +71,11 @@ VERSION = (ROOT / "VERSION.txt").read_text(encoding="utf-8").splitlines()[0].str
 CREATE_NO_WINDOW = 0x08000000
 MAX_BODY = 16 * 1024 * 1024
 SID_RE = re.compile(r"^[0-9a-zA-Z_-]{8,64}$")
+REQUEST_ID_RE = re.compile(r"^[0-9A-Za-z_.-]{1,100}$")
+# Headers for the static HTTPS-only web client (web/).  Every response served
+# from webclient.serve() must carry these; see Handler.send_web().
+WEB_CSP = ("default-src 'self'; script-src 'self'; style-src 'self'; connect-src 'self'; "
+           "img-src 'self' data:; frame-ancestors 'none'; base-uri 'none'; form-action 'self'")
 TUNNEL_HOST = os.environ.get("DSH_TUNNEL_HOST", "")
 if not TUNNEL_HOST and (HERE / "tunnel_url.txt").is_file():
     TUNNEL_HOST = urlparse((HERE / "tunnel_url.txt").read_text(encoding="utf-8").strip()).hostname or ""
@@ -63,16 +85,16 @@ def load_token() -> str:
     CENTRAL_TOKEN_DIR.mkdir(parents=True, exist_ok=True)
     if CENTRAL_TOKEN_FILE.exists():
         token = CENTRAL_TOKEN_FILE.read_text(encoding="utf-8").strip()
-        if re.fullmatch(r"[0-9a-f]{16}", token):
+        if re.fullmatch(r"[0-9a-f]{16}|[0-9a-f]{32}", token):
             return token
     if TOKEN_FILE.exists():
         token = TOKEN_FILE.read_text(encoding="utf-8").strip()
-        if re.fullmatch(r"[0-9a-f]{16}", token):
+        if re.fullmatch(r"[0-9a-f]{16}|[0-9a-f]{32}", token):
             temporary = CENTRAL_TOKEN_FILE.with_suffix(".tmp")
             temporary.write_text(token + "\n", encoding="utf-8")
             os.replace(temporary, CENTRAL_TOKEN_FILE)
             return token
-    token = uuid.uuid4().hex[:16]
+    token = secrets.token_hex(16)
     temporary = CENTRAL_TOKEN_FILE.with_suffix(".tmp")
     temporary.write_text(token + "\n", encoding="utf-8")
     os.replace(temporary, CENTRAL_TOKEN_FILE)
@@ -80,6 +102,16 @@ def load_token() -> str:
 
 
 TOKEN = load_token()
+SECURITY = security.SecurityStore(CENTRAL_TOKEN_DIR / "security", TOKEN)
+CLIPBOARD = clipboard.Clipboard()
+NOTIFICATIONS = notifications.Notifications()
+PHONE = phonecontrol.PhoneControl()
+TEMPLATES = content.TemplateStore(CENTRAL_TOKEN_DIR / "templates.json")
+STT_SESSIONS = content.SttSessions(lambda audio: stt(audio))
+MDNS = mdns.MdnsResponder(socket.gethostname(), PORT, "127.0.0.1", VERSION)
+TRAY = tray.TrayIcon(f"http://127.0.0.1:{PORT}/pair")
+TRANSFERS = transfers.TransferQueue(CENTRAL_TOKEN_DIR / "transfers",
+                                    lambda task: notifications.transfer_notification(NOTIFICATIONS.add, task))
 BACKEND_FILE = CENTRAL_TOKEN_DIR / "backend.json"
 
 
@@ -216,9 +248,31 @@ class RateLimiter:
     def failed_auth(self, ip: str) -> None:
         now = time.monotonic()
         with self.lock:
-            count, _ = self.failures.get(ip, (0, 0))
+            count, locked_until = self.failures.get(ip, (0, 0))
+            if locked_until and locked_until <= now:
+                count = 0  # lockout served: start a fresh window
             count += 1
             self.failures[ip] = (count, now + 60 if count >= 5 else 0)
+
+    def attempt(self, ip: str) -> bool:
+        """Atomically reserve one credential check (concurrency-safe lockout)."""
+        now = time.monotonic()
+        with self.lock:
+            count, locked_until = self.failures.get(ip, (0, 0))
+            if locked_until > now:
+                return False
+            if locked_until and locked_until <= now:
+                count = 0  # lockout served: start a fresh window
+            count += 1
+            if count > 5:
+                self.failures[ip] = (count, now + 60)
+                return False
+            self.failures[ip] = (count, 0)
+            return True
+
+    def succeeded(self, ip: str) -> None:
+        with self.lock:
+            self.failures.pop(ip, None)
 
 
 LIMITER = RateLimiter()
@@ -266,19 +320,20 @@ class RpcCache:
                     self.values[key] = (created, dict(value, messages=rows[-600:]))
 
     def get(self, key: str, ttl: float, fetcher: Callable[[], Any], disk: Path | None = None,
-            background: bool = False) -> Any:
+            background: bool = False, raise_errors: bool = False) -> Any:
         now = time.monotonic()
         with self.lock:
             cached = self.values.get(key)
             if cached and now - cached[0] > 12 * 3600:
                 cached = None
+            failed_at = self.fail_at.get(key)
             if cached and (now - cached[0] <= ttl or background):
                 METRICS.count("cache_hit")
-                if background and now - cached[0] > 15 and now - self.fail_at.get(key, 0) > 120:
+                if background and now - cached[0] > 15 and (failed_at is None or now - failed_at > 120):
                     threading.Thread(target=self._refresh_bg, args=(key, fetcher, disk), daemon=True).start()
                 return cached[1]
             METRICS.count("cache_miss")
-            if not cached and now - self.fail_at.get(key, 0) < 120:
+            if not cached and failed_at is not None and now - failed_at < 120:
                 return None
         flight = self.flight(key)
         with flight:
@@ -287,13 +342,16 @@ class RpcCache:
                 cached = self.values.get(key)
                 if cached and now - cached[0] > 12 * 3600:
                     cached = None
+                failed_at = self.fail_at.get(key)
                 if cached and (now - cached[0] <= ttl or background):
                     return cached[1]
-                if not cached and now - self.fail_at.get(key, 0) < 120:
+                if not cached and failed_at is not None and now - failed_at < 120:
                     return None
             try:
                 value = fetcher()
             except Exception:
+                if raise_errors:
+                    raise
                 with self.lock:
                     self.fail_at[key] = time.monotonic()
                 METRICS.count("errors_total")
@@ -341,6 +399,30 @@ _PENDING_LOCK = threading.Lock()
 _PENDING: defaultdict[str, list[dict[str, Any]]] = defaultdict(list)
 _STREAMS_LOCK = threading.Lock()
 _STREAMS: dict[str, threading.Event] = {}
+_STREAM_READERS: dict[int, threading.Thread] = {}
+
+
+def _stop_all_streams() -> None:
+    """Signal every active SSE reader and wait for native children to be reaped."""
+    with _STREAMS_LOCK:
+        events = list(_STREAMS.values())
+        readers = list(_STREAM_READERS.values())
+    for event in events:
+        event.set()
+    deadline = time.monotonic() + 5.0
+    for reader in readers:
+        reader.join(timeout=max(0.0, deadline - time.monotonic()))
+
+
+def _peer_closed(connection: Any) -> bool:
+    """Whether the SSE client closed its socket while no frame was being sent."""
+    try:
+        readable, _, _ = select.select([connection], [], [], 0)
+        if readable:
+            return not connection.recv(1, socket.MSG_PEEK)
+    except OSError:
+        return True
+    return False
 
 
 def _cache_path(key: str) -> Path:
@@ -399,7 +481,7 @@ def _history_cached(sid: str, limit: int, before: str = "") -> Any:
 
 
 def _misc_cached(kind: str, sid: str, ttl: float, fetcher: Callable[[], Any]) -> Any:
-    return CACHE.get(f"{kind}:{sid or 'default'}", ttl, fetcher)
+    return CACHE.get(f"{kind}:{sid or 'default'}", ttl, fetcher, raise_errors=True)
 
 
 def _refresh_sessions_bg() -> None:
@@ -463,6 +545,24 @@ def mouse_action(data: dict[str, Any]) -> None:
         user32.SetCursorPos(int(data["x"]), int(data["y"]))
     events = {"leftdown": 0x0002, "leftup": 0x0004, "rightdown": 0x0008, "rightup": 0x0010,
               "middledown": 0x0020, "middleup": 0x0040}
+    if action == "drag":
+        points = data.get("points", [])
+        if not isinstance(points, list) or not 2 <= len(points) <= 500:
+            raise ValueError("Drag requires 2-500 points")
+        try:
+            coords = [(int(point[0]), int(point[1])) for point in points]
+        except (TypeError, ValueError, IndexError, KeyError) as exc:
+            raise ValueError("Drag points must be [x, y] pairs") from exc
+        user32.SetCursorPos(*coords[0])
+        try:
+            user32.mouse_event(events["leftdown"], 0, 0, 0, 0)
+            for x, y in coords[1:]:
+                user32.SetCursorPos(x, y)
+                time.sleep(.003)
+        finally:
+            # Always release the button, even if a point is malformed mid-drag.
+            user32.mouse_event(events["leftup"], 0, 0, 0, 0)
+        return
     if action == "click":
         button = str(data.get("button", "left"))
         for _ in range(max(1, min(int(data.get("count", 1)), 3))):
@@ -479,6 +579,24 @@ def keyboard_action(data: dict[str, Any]) -> None:
         raise RuntimeError("Keyboard control requires Windows")
     user32 = ctypes.windll.user32
     action = str(data.get("action", "type"))
+    if action in {"shortcut", "paste"}:
+        if action == "paste":
+            CLIPBOARD.set(str(data.get("text", "")))
+            keys = ["CTRL", "V"]
+        else:
+            keys = [str(key).upper() for key in data.get("keys", [])][:8]
+        codes = {"CTRL": 0x11, "SHIFT": 0x10, "ALT": 0x12, "WIN": 0x5B, "ENTER": 0x0D,
+                 "ESC": 0x1B, "TAB": 0x09, "BACKSPACE": 0x08, "DELETE": 0x2E, "UP": 0x26,
+                 "DOWN": 0x28, "LEFT": 0x25, "RIGHT": 0x27, "HOME": 0x24, "END": 0x23,
+                 **{f"F{number}": 0x70 + number - 1 for number in range(1, 13)}}
+        resolved = [codes.get(key, user32.VkKeyScanW(ord(key)) & 0xFF if len(key) == 1 else 0) for key in keys]
+        if not resolved or any(not code for code in resolved):
+            raise ValueError("Invalid keyboard shortcut")
+        for code in resolved:
+            user32.keybd_event(code, 0, 0, 0)
+        for code in reversed(resolved):
+            user32.keybd_event(code, 0, 2, 0)
+        return
     if action == "key":
         key = str(data.get("text", "")).upper()
         codes = {"ENTER": 0x0D, "ESC": 0x1B, "TAB": 0x09, "BACKSPACE": 0x08, "DELETE": 0x2E,
@@ -493,10 +611,10 @@ def keyboard_action(data: dict[str, Any]) -> None:
 
     class KEYBDINPUT(ctypes.Structure):
         _fields_ = [("wVk", wintypes.WORD), ("wScan", wintypes.WORD), ("dwFlags", wintypes.DWORD),
-                    ("time", wintypes.DWORD), ("dwExtraInfo", wintypes.ULONG_PTR)]
+                    ("time", wintypes.DWORD), ("dwExtraInfo", ctypes.c_size_t)]
     class MOUSEINPUT(ctypes.Structure):
         _fields_ = [("dx", wintypes.LONG), ("dy", wintypes.LONG), ("mouseData", wintypes.DWORD),
-                    ("dwFlags", wintypes.DWORD), ("time", wintypes.DWORD), ("dwExtraInfo", wintypes.ULONG_PTR)]
+                    ("dwFlags", wintypes.DWORD), ("time", wintypes.DWORD), ("dwExtraInfo", ctypes.c_size_t)]
     class INPUTUNION(ctypes.Union):
         _fields_ = [("ki", KEYBDINPUT), ("mi", MOUSEINPUT)]
     class INPUT(ctypes.Structure):
@@ -565,7 +683,7 @@ def _crop_bounds(x: int, y: int, width: int, height: int, crop_x: int | None, cr
 
 
 def screenshot(monitor: int = -1, width: int = 1280, crop_x: int | None = None, crop_y: int | None = None,
-               crop_width: int | None = None, crop_height: int | None = None) -> bytes:
+               crop_width: int | None = None, crop_height: int | None = None, quality: int = 92) -> bytes:
     if os.name != "nt":
         raise RuntimeError("Screenshots require Windows")
     displays = screens()
@@ -580,7 +698,8 @@ def screenshot(monitor: int = -1, width: int = 1280, crop_x: int | None = None, 
     x, y, shot_width, shot_height = _crop_bounds(x, y, shot_width, shot_height, crop_x, crop_y, crop_width, crop_height)
     width = max(1, min(int(width or shot_width), shot_width, 7680))
     height = max(1, round(shot_height * width / shot_width))
-    if dshstream.native_available():
+    quality = max(1, min(int(quality), 100))
+    if quality == 92 and dshstream.native_available():
         target = CENTRAL_TOKEN_DIR / f"native-screen-{uuid.uuid4().hex}.jpg"
         try:
             result = subprocess.run([str(dshstream.NATIVE_EXE), "capture", "--x", str(x), "--y", str(y),
@@ -616,14 +735,15 @@ $g2.DrawImage($src,0,0,$OW,$OH)
 $ms = New-Object System.IO.MemoryStream
 $codec = [System.Drawing.Imaging.ImageCodecInfo]::GetImageEncoders() | Where-Object {$_.MimeType -eq 'image/jpeg'}
 $ep = New-Object System.Drawing.Imaging.EncoderParameters 1
-$ep.Param[0] = New-Object System.Drawing.Imaging.EncoderParameter ([System.Drawing.Imaging.Encoder]::Quality),92L
+$ep.Param[0] = New-Object System.Drawing.Imaging.EncoderParameter ([System.Drawing.Imaging.Encoder]::Quality),([long]$env:DSH_SHOT_Q)
 $bmp.Save($ms,$codec,$ep)
 [Console]::OpenStandardOutput().Write($ms.ToArray(),0,$ms.Length)
 $g.Dispose();$g2.Dispose();$src.Dispose();$bmp.Dispose();$ms.Dispose()
 """
     environment = os.environ.copy()
     environment.update({"DSH_SHOT_X": str(x), "DSH_SHOT_Y": str(y), "DSH_SHOT_W": str(shot_width),
-                        "DSH_SHOT_H": str(shot_height), "DSH_SHOT_OW": str(width), "DSH_SHOT_OH": str(height)})
+                        "DSH_SHOT_H": str(shot_height), "DSH_SHOT_OW": str(width), "DSH_SHOT_OH": str(height),
+                        "DSH_SHOT_Q": str(quality)})
     result = subprocess.run(["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", script],
                             capture_output=True, timeout=15, creationflags=CREATE_NO_WINDOW, env=environment)
     if result.returncode or not result.stdout.startswith(b"\xff\xd8"):
@@ -657,7 +777,7 @@ class _Shell:
             return
         decoder = codecs.getincrementaldecoder("utf-8")("replace")
         while True:
-            chunk = proc.stdout.read(4096)
+            chunk = proc.stdout.read1(4096)
             if not chunk:
                 break
             text = decoder.decode(chunk)
@@ -702,10 +822,33 @@ class _Shell:
                 proc.kill()
 
 
-SHELL = _Shell()
+TERMINAL = terminal.TerminalManager(CENTRAL_TOKEN_DIR / "terminal")
+SHELL = terminal.LegacyShell(TERMINAL)
 
 
 def stt(audio: bytes) -> str:
+    with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as handle:
+        handle.write(audio)
+        path = handle.name
+    try:
+        sherpa = HERE / "stt-sherpa.js"
+        if sherpa.is_file():
+            node = os.environ.get("DSH_NODE") or "node"
+            result = subprocess.run([node, str(sherpa), path], capture_output=True, text=True,
+                                    encoding="utf-8", errors="replace", timeout=180,
+                                    creationflags=CREATE_NO_WINDOW if os.name == "nt" else 0)
+            if result.returncode == 0 and result.stdout.strip():
+                return result.stdout.strip()
+            logging.getLogger("bridge").warning("sherpa stt failed: %s", result.stderr[-300:])
+    finally:
+        try:
+            os.unlink(path)
+        except OSError:
+            pass
+    return _stt_legacy(audio)
+
+
+def _stt_legacy(audio: bytes) -> str:
     script = HERE / "stt.ps1"
     if not script.is_file():
         raise RuntimeError("Speech recognition script is missing")
@@ -734,7 +877,23 @@ def client_platform(handler: BaseHTTPRequestHandler) -> str:
     return "unknown"
 
 
+def _is_lan_ipv4(value: str) -> bool:
+    try:
+        address = ipaddress.ip_address(value)
+    except ValueError:
+        return False
+    return address.version == 4 and address.is_private and not address.is_loopback and not address.is_link_local
+
+
 def local_endpoints() -> list[dict[str, Any]]:
+    # Prefer physical NICs: virtual adapters (Hyper-V/VirtualBox/WSL) have
+    # their own MACs and the phone cannot reach those subnets anyway.
+    # Only private/LAN IPv4 addresses are ever advertised.
+    physical = [item for item in netinfo.physical_interfaces() if _is_lan_ipv4(item["ip"])]
+    if physical:
+        return [{"url": f"http://{item['ip']}:{PORT}", "type": "lan", "ip": item["ip"],
+                 "mac": item["mac"], "prefix": item["prefix"], "name": item["desc"]}
+                for item in physical]
     addresses = set()
     try:
         for item in socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET):
@@ -749,7 +908,63 @@ def local_endpoints() -> list[dict[str, Any]]:
         pass
     mac = ":".join(f"{(uuid.getnode() >> shift) & 0xff:02X}" for shift in range(40, -1, -8))
     return [{"url": f"http://{ip}:{PORT}", "type": "lan", "ip": ip, "mac": mac}
-            for ip in sorted(addresses) if not ip.startswith(("127.", "169.254."))]
+            for ip in sorted(addresses) if _is_lan_ipv4(ip)]
+
+
+def _lan_source_allowed(source_ip: str) -> bool:
+    """UDP discovery must stay LAN-only: same physical subnet, private IP."""
+    try:
+        address = ipaddress.ip_address(source_ip)
+    except ValueError:
+        return False
+    if address.is_loopback:
+        return True
+    if not address.is_private:
+        return False
+    for item in local_endpoints():
+        try:
+            network = ipaddress.ip_network(f"{item['ip']}/{item.get('prefix', 24)}", strict=False)
+        except ValueError:
+            continue
+        if address in network:
+            return True
+    return False
+
+
+def _local_ip_for(remote_ip: str) -> str:
+    """Local interface address the OS would use to reach remote_ip."""
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+            sock.connect((remote_ip, 9))
+            return sock.getsockname()[0]
+    except OSError:
+        return ""
+
+
+def _udp_announce(sender_ip: str = "") -> dict[str, Any]:
+    """UDP discovery reply: identity, MAC, endpoints and a one-time pairing token."""
+    endpoints = local_endpoints()
+    local_ip = _local_ip_for(sender_ip) if sender_ip else ""
+    chosen = next((item for item in endpoints if item["ip"] == local_ip), None)
+    if chosen is None and endpoints:
+        chosen = endpoints[0]
+    servers = [item["url"] for item in endpoints]
+    if chosen and chosen["url"] in servers:
+        servers.remove(chosen["url"])
+        servers.insert(0, chosen["url"])
+    pairing = SECURITY.create_pairing(120)
+    return {
+        "type": udpdiscovery.ANNOUNCE_TYPE, "v": udpdiscovery.VERSION,
+        "name": socket.gethostname(), "host": socket.gethostname(),
+        "port": PORT, "version": VERSION,
+        "mac": chosen["mac"] if chosen else "",
+        "url": servers[0] if servers else "",
+        "servers": servers,
+        "endpoints": endpoints,
+        "token": pairing["token"],
+        "tokenType": "pairing-once",
+        "expiresIn": int(pairing["ttl"]),
+    }
 
 
 def root_session(sid: str) -> str:
@@ -757,17 +972,157 @@ def root_session(sid: str) -> str:
     return next((str(row.get("cwd", "")) for row in rows if row.get("id") == sid), "")
 
 
+def _is_unc_path(text: str) -> bool:
+    """UNC / device paths make resolve() touch the network — refuse up front."""
+    return text.replace("/", "\\").startswith("\\\\")
+
+
+def _path_parts_within(full: Path, root: Path) -> bool:
+    """Component-wise, case-sensitive containment check.
+
+    pathlib's relative_to()/os.path.commonpath() use Windows case folding,
+    which treats e.g. 'İ' and 'i' + U+0307 as the same directory. Comparing
+    resolved path parts as exact strings avoids that class of bypass.
+    """
+    try:
+        full_parts = full.parts
+        root_parts = root.parts
+    except (TypeError, ValueError):
+        return False
+    return len(full_parts) >= len(root_parts) and full_parts[:len(root_parts)] == root_parts
+
+
 def _path_within(root: str, requested: str) -> Path:
     if len(root) > 1024 or len(requested) > 1024:
         raise ValueError("Path is too long")
+    if _is_unc_path(root) or _is_unc_path(requested):
+        raise PermissionError("UNC paths are not allowed")
     root_path = Path(root).resolve()
     full = Path(requested)
     if not full.is_absolute():
         full = root_path / full
     full = full.resolve()
-    if os.path.commonpath([str(root_path), str(full)]) != str(root_path):
+    if not _path_parts_within(full, root_path):
         raise PermissionError("Path escapes its allowed root")
     return full
+
+
+_FILE_ROOTS_CACHE: dict[str, tuple[float, list[Path]]] = {}
+
+
+def allowed_file_roots() -> list[Path]:
+    """Server-side allowlist for raw filesystem routes (never client chosen).
+
+    Default-deny: when DSH_FILE_ROOTS is unset (or has no usable absolute
+    directory) the raw-file routes refuse every path with 403.  The operator
+    must opt in explicitly with an ``os.pathsep``-separated list of absolute
+    directories.  There is no implicit "whole home directory" root.
+    """
+    raw = os.environ.get("DSH_FILE_ROOTS", "")
+    now = time.monotonic()
+    cached = _FILE_ROOTS_CACHE.get(raw)
+    if cached and now - cached[0] < 30:
+        return list(cached[1])
+    roots: list[Path] = []
+    for part in raw.split(os.pathsep):
+        part = part.strip()
+        if not part:
+            continue
+        candidate = Path(part).expanduser()
+        if not candidate.is_absolute():
+            # A relative entry would depend on the process CWD (e.g. System32).
+            logging.getLogger("bridge").warning("Ignoring relative DSH_FILE_ROOTS entry: %s", part)
+            continue
+        roots.append(candidate)
+    if not roots:
+        # Default deny.  Never fall back to Path.home(): that would expose
+        # SSH keys, browser profiles and every other user file to a paired
+        # device.  Raw file access requires an explicit DSH_FILE_ROOTS.
+        _FILE_ROOTS_CACHE[raw] = (now, [])
+        return []
+    result: list[Path] = []
+    for root in roots:
+        try:
+            resolved = root.resolve()
+        except (OSError, RuntimeError, ValueError):
+            continue
+        if resolved.is_dir() and resolved not in result:
+            result.append(resolved)
+    _FILE_ROOTS_CACHE[raw] = (now, result)
+    return list(result)
+
+
+def _is_allowed_path(path: Path) -> bool:
+    try:
+        if _is_unc_path(str(path)):
+            return False
+        full = path.resolve()
+    except (OSError, RuntimeError, ValueError):
+        return False
+    if _is_unc_path(str(full)):
+        return False
+    if _is_sensitive_path(full):
+        return False
+    for root in allowed_file_roots():
+        if _path_parts_within(full, root):
+            return True
+    return False
+
+
+def _require_allowed_path(path: Path) -> Path:
+    if _is_unc_path(str(path)):
+        raise PermissionError("UNC paths are not allowed")
+    try:
+        full = path.resolve()
+    except (OSError, RuntimeError, ValueError) as exc:
+        raise PermissionError("Path cannot be resolved") from exc
+    if not _is_allowed_path(full):
+        raise PermissionError("Path is outside the allowed file roots")
+    return full
+
+
+def auth_targets() -> set[str]:
+    """Server-configured owner email/phone targets allowed to receive codes."""
+    raw = os.environ.get("DSH_AUTH_TARGETS", "")
+    return {part.strip().casefold() for part in raw.replace(";", ",").split(",") if part.strip()}
+
+
+_SENSITIVE_HOME_ENTRIES = (".aws", ".kube", ".netrc", ".git-credentials", ".npmrc",
+                           ".gnupg", ".azure", ".docker", ".password-store")
+_SENSITIVE_PATH_COMPONENTS = frozenset(name.casefold() for name in _SENSITIVE_HOME_ENTRIES) | {".ssh"}
+
+
+def _is_sensitive_path(full: Path) -> bool:
+    """Credential material that must never be readable via file APIs.
+
+    Blocks DSH's own token directory, ~/.ssh, and well-known credential
+    locations (cloud CLI configs, registry/netrc credentials, browser/AppData
+    profiles).  A sensitive name anywhere in the path is refused, even when
+    the operator listed a broader DSH_FILE_ROOTS entry.
+    """
+    try:
+        if any(part.casefold() in _SENSITIVE_PATH_COMPONENTS for part in full.parts):
+            return True
+    except (AttributeError, TypeError, ValueError):
+        pass
+    candidates: list[Path] = []
+    try:
+        candidates.append(CENTRAL_TOKEN_DIR.resolve())
+    except (OSError, RuntimeError, ValueError):
+        pass
+    try:
+        home = Path.home()
+        candidates.extend([home / ".dsh", home / ".ssh"])
+        candidates.extend(home / name for name in _SENSITIVE_HOME_ENTRIES)
+    except (RuntimeError, OSError, KeyError):
+        pass
+    for base in candidates:
+        try:
+            if _path_parts_within(full, base.resolve()):
+                return True
+        except (OSError, RuntimeError, ValueError):
+            continue
+    return False
 
 
 def _apk_info() -> dict[str, Any]:
@@ -849,6 +1204,15 @@ class ThreadPoolMixIn(ThreadingMixIn):
             self.shutdown_request(request)
             self.slots.release()
 
+    def handle_error(self, request: Any, client_address: Any) -> None:
+        # Phone clients drop connections all the time (screen-off, Wi-Fi
+        # roaming). Those resets are not server errors and must not spam the
+        # error log with multi-line tracebacks.
+        error = sys.exc_info()[1]
+        if isinstance(error, (ConnectionResetError, ConnectionAbortedError, BrokenPipeError, TimeoutError)):
+            return
+        super().handle_error(request, client_address)
+
     def server_close(self) -> None:
         super().server_close()
         if hasattr(self, "executor"):
@@ -874,6 +1238,9 @@ class Handler(BaseHTTPRequestHandler):
         self.request_id = uuid.uuid4().hex[:16]
 
     def parse_request(self) -> bool:
+        # A keep-alive connection serves many requests: reset the timer per
+        # request so latency metrics do not measure the connection's lifetime.
+        self.started = time.monotonic()
         valid = super().parse_request()
         if valid:
             self.request_id = self.headers.get("X-Request-Id", self.request_id)[:100]
@@ -909,6 +1276,22 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(len(body)))
         if filename:
             self.send_header("Content-Disposition", f"attachment; filename*=UTF-8''{quote(filename)}")
+        self.end_headers()
+        self.wfile.write(body)
+
+    def send_web(self, body: bytes, content_type: str, status: int = 200) -> None:
+        """Serve one static web-client asset with strict security headers.
+
+        Unlike send_bytes(), this adds the CSP (and friends) before the single
+        end_headers() call, so no duplicate headers are emitted.
+        """
+        self.send_response(status)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Content-Security-Policy", WEB_CSP)
+        self.send_header("X-Frame-Options", "DENY")
+        self.send_header("Referrer-Policy", "no-referrer")
+        self.send_header("Cache-Control", "no-store")
         self.end_headers()
         self.wfile.write(body)
 
@@ -955,12 +1338,17 @@ class Handler(BaseHTTPRequestHandler):
         header = self.headers.get("X-Bridge-Token", "")
         query = parse_qs(urlparse(self.path).query).get("t", [""])[0]
         supplied = header or query
-        secret = os.environ.get("DSH_2FA_TOTP_SECRET", "")
+        role = SECURITY.authenticate(supplied)
+        if not role:
+            return False
+        secret = SECURITY.totp_secret()
         if secret:
             otp = self.headers.get("X-Bridge-OTP", "")
             if not hmac.compare_digest(otp, _totp(secret)):
                 return False
-        return hmac.compare_digest(supplied, TOKEN)
+        self.access_role = role
+        self.access_token = supplied
+        return True
 
     def client_key(self) -> str:
         source = self.client_address[0]
@@ -983,15 +1371,26 @@ class Handler(BaseHTTPRequestHandler):
         port = self.server.server_address[1]
         return host in {f"127.0.0.1:{port}", f"localhost:{port}", f"[::1]:{port}"}
 
-    def require_auth(self) -> bool:
+    def require_auth(self, route: str) -> bool:
         ip = self.client_key()
-        if not LIMITER.allowed(ip):
-            self.send_json({"ok": False, "error": "rate_limited"}, 429)
-            return False
         if not self.authorized():
+            # The failed-auth lock only gates unauthenticated callers: a valid
+            # token (+ TOTP) must keep working from a locked-out IP.
+            if not LIMITER.allowed(ip):
+                self.send_json({"ok": False, "error": "rate_limited"}, 429)
+                return False
             LIMITER.failed_auth(ip)
             self.send_json({"ok": False, "error": "unauthorized"}, 401)
             return False
+        if self.access_role == "readonly" and self.command != "GET" and route != "/api/auth/logout":
+            self.send_json({"ok": False, "error": "read_only"}, 403)
+            return False
+        if route in {"/api/devices", "/api/devices/revoke", "/api/security", "/api/security/totp",
+                     "/api/auth/password", "/api/pair/code", "/api/diagnostics/export",
+                     "/api/phone/command", "/api/phone/commands", "/api/phone/result", "/api/phone/status"} and self.access_role != "admin":
+            self.send_json({"ok": False, "error": "admin_required"}, 403)
+            return False
+        SECURITY.audit(route, self.command, ip, self.access_role)
         return True
 
     def query(self) -> dict[str, list[str]]:
@@ -1038,7 +1437,23 @@ class Handler(BaseHTTPRequestHandler):
                 else:
                     self._pair_page()
                 return
-            if not self.require_auth():
+            if route == "/api/pair/exchange":
+                self._pair_exchange()
+                return
+            if method == "GET":
+                asset = webclient.serve(route)
+                if asset is not None:
+                    self.send_web(asset[0], asset[1])
+                    return
+            if route in {"/api/auth/login", "/api/auth/code"}:
+                self._auth_endpoint(route)
+                return
+            if route == "/api/auth/info" and method == "GET":
+                methods = otpdelivery.available()
+                self.send_json({"ok": True, "usernamePassword": SECURITY.has_account(),
+                                "email": methods["email"], "sms": methods["sms"]})
+                return
+            if not self.require_auth(route):
                 return
             if method == "GET":
                 self._get(route)
@@ -1054,10 +1469,26 @@ class Handler(BaseHTTPRequestHandler):
             self.send_json({"ok": False, "error": str(exc)}, 403)
         except dshapi.DshError as exc:
             status = 404 if exc.code == "not_found" else 400 if exc.code in {"rpc_error", "no_user_message", "invalid_attachment"} or exc.code.endswith("_not_supported") else 502
-            self.send_json({"ok": False, "error": exc.code if status == 502 else str(exc)}, status)
+            body = {"ok": False, "error": exc.code if status == 502 or exc.code.endswith("_not_supported") else str(exc)}
+            if exc.code.endswith("_not_supported"):
+                body["message"] = str(exc)
+            self.send_json(body, status)
         except Exception as exc:
             logging.getLogger("bridge").error(json.dumps({"ts": time.time(), "route": route, "method": method, "err": type(exc).__name__}))
             self.send_json({"ok": False, "error": str(exc)[:500]}, 500)
+
+    def visible_endpoints(self) -> list[dict[str, Any]]:
+        """LAN endpoints; MAC only for direct private-LAN clients, never else."""
+        endpoints = local_endpoints()
+        source = self.client_address[0] if getattr(self, "client_address", None) else ""
+        try:
+            address = ipaddress.ip_address(source)
+            direct_lan = address.is_private and not address.is_loopback and not address.is_link_local
+        except ValueError:
+            direct_lan = False
+        if self.client_key().startswith("tunnel:") or not direct_lan:
+            return [{key: value for key, value in item.items() if key != "mac"} for item in endpoints]
+        return endpoints
 
     def _get(self, route: str) -> None:
         if route == "/api/backend":
@@ -1067,6 +1498,18 @@ class Handler(BaseHTTPRequestHandler):
             ]})
         elif route == "/api/ping":
             self.send_json({"ok": True, "time": time.time(), "host": socket.gethostname(), "clientPlatform": client_platform(self)})
+        elif route == "/api/diagnostics":
+            self.send_json(system.diagnostics(VERSION, PORT, self.visible_endpoints(), dshapi.discover_authority))
+        elif route == "/api/diagnostics/export":
+            snapshot = system.diagnostics(VERSION, PORT, self.visible_endpoints(), dshapi.discover_authority)
+            log_path = Path(os.environ["DSH_LOG_FILE"]) if os.environ.get("DSH_LOG_FILE") else HERE / "bridge.out.log"
+            self.send_bytes(system.diagnostics_zip(snapshot, [log_path], SECURITY.audit_file), "application/zip", filename="dsh-diagnostics.zip")
+        elif route == "/api/update/check":
+            self.send_json({"ok": True, "current": VERSION, "latest": VERSION, "updateAvailable": False, "apk": _apk_info()})
+        elif route == "/api/system/autostart":
+            self.send_json({"ok": True, "enabled": system.autostart_get()})
+        elif route == "/api/system/tray":
+            self.send_json({"ok": True, "running": TRAY.running, "mdns": MDNS.running})
         elif route == "/api/status":
             pids = dshapi.dsh_pids()
             rpc_ok = True
@@ -1076,7 +1519,7 @@ class Handler(BaseHTTPRequestHandler):
                 rpc_ok = False
             self.send_json({"ok": True, "dshRunning": bool(pids), "dshPid": pids[0] if pids else 0, "rpc": rpc_ok})
         elif route == "/api/endpoints":
-            self.send_json({"ok": True, "endpoints": local_endpoints()})
+            self.send_json({"ok": True, "endpoints": self.visible_endpoints()})
         elif route == "/api/apk":
             self.send_file(APK, "application/vnd.android.package-archive", APK.name)
         elif route == "/api/apk/info":
@@ -1138,8 +1581,17 @@ class Handler(BaseHTTPRequestHandler):
             self.send_json({"ok": True, "items": items})
         elif route == "/api/dsh/export":
             sid = self.valid_sid(self.q1("sid"))
-            text = kimibackend.export_conversation(sid) if _is_kimi(sid) else dshapi.export_conversation(sid)
-            self.send_bytes(text.encode("utf-8"), "text/plain; charset=utf-8", filename=f"dsh-{sid}.txt")
+            export_format = self.q1("format", "text")
+            if export_format in {"markdown", "pdf"}:
+                rows = kimibackend.messages(sid, 200)[0] if _is_kimi(sid) else dshapi.messages(sid, 200)[0]
+                text = content.conversation_markdown(sid, rows)
+                if export_format == "pdf":
+                    self.send_bytes(content.export_pdf(text), "application/pdf", filename=f"dsh-{sid}.pdf")
+                else:
+                    self.send_bytes(text.encode("utf-8"), "text/markdown; charset=utf-8", filename=f"dsh-{sid}.md")
+            else:
+                text = kimibackend.export_conversation(sid) if _is_kimi(sid) else dshapi.export_conversation(sid)
+                self.send_bytes(text.encode("utf-8"), "text/plain; charset=utf-8", filename=f"dsh-{sid}.txt")
         elif route == "/api/dsh/attachment":
             path = dshapi.attachment_path(self.q1("id"))
             self.send_file(path)
@@ -1148,7 +1600,17 @@ class Handler(BaseHTTPRequestHandler):
         elif route == "/api/dsh/memes":
             self.send_json({"ok": True, "items": dshapi.meme_list(self.q1("q"), int(self.q1("limit", "50")), int(self.q1("offset", "0")))})
         elif route == "/api/fs/dirs":
-            self.send_json({"ok": True, **dshapi.list_directories(self.q1("path"))})
+            requested = self.q1("path")
+            if not requested:
+                roots = [{"name": str(root), "path": str(root)} for root in allowed_file_roots()]
+                self.send_json({"ok": True, "path": "", "parent": "", "dirs": roots})
+            else:
+                current = _require_allowed_path(Path(requested))
+                listing = dshapi.list_directories(str(current))
+                listing["dirs"] = [item for item in listing.get("dirs", []) if _is_allowed_path(Path(item["path"]))]
+                if listing.get("parent") and not _is_allowed_path(Path(listing["parent"])):
+                    listing["parent"] = ""
+                self.send_json({"ok": True, **listing})
         elif route == "/api/files/list":
             sid = self.valid_sid(self.q1("sid"))
             path = self.q1("path")
@@ -1170,20 +1632,51 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_json({"ok": True, "path": path, "text": text, "lines": text.count("\n") + bool(text),
                                 "bytes": len(text.encode("utf-8")), "eof": len(text) < 200000})
         elif route == "/api/files/raw":
-            path = _path_within(self.q1("root"), self.q1("path"))
+            raw_path = self.q1("path")
+            root_arg = self.q1("root")
+            candidate = _path_within(root_arg, raw_path) if root_arg else Path(raw_path)
+            path = _require_allowed_path(candidate)
             self.send_file(path, filename=path.name)
         elif route == "/api/files/stat":
-            path = Path(self.q1("path")).resolve()
+            path = _require_allowed_path(Path(self.q1("path")))
             stat = path.stat()
             self.send_json({"ok": True, "path": str(path), "name": path.name,
                             "type": "directory" if path.is_dir() else "file", "size": stat.st_size})
+        elif route == "/api/devices":
+            self.send_json({"ok": True, "items": SECURITY.devices()})
+        elif route == "/api/security":
+            self.send_json({"ok": True, "totpEnabled": bool(SECURITY.totp_secret()), "role": self.access_role})
+        elif route == "/api/windows":
+            self.send_json({"ok": True, "windows": windowmgr.windows()})
+        elif route == "/api/notifications":
+            self.send_json(NOTIFICATIONS.read(int(self.q1("since", "0")), float(self.q1("wait", "0"))))
+        elif route == "/api/templates":
+            self.send_json({"ok": True, "items": TEMPLATES.items})
+        elif route == "/api/clipboard":
+            self.send_json({"ok": True, "text": CLIPBOARD.get()})
+        elif route == "/api/transfers":
+            self.send_json({"ok": True, "items": TRANSFERS.list()})
+        elif route == "/api/transfers/file":
+            self.send_file(TRANSFERS.file(self.q1("id")), filename=TRANSFERS.get(self.q1("id"))["name"])
+        elif route == "/api/terminal/list":
+            self.send_json({"ok": True, "items": TERMINAL.list()})
+        elif route == "/api/terminal/read":
+            self.send_json(TERMINAL.get(self.q1("id")).read(int(self.q1("since", "0"))))
+        elif route == "/api/terminal/history":
+            self.send_json({"ok": True, "items": TERMINAL.history(self.q1("id"))})
         elif route == "/api/shell/read":
             self.send_json(SHELL.read(int(self.q1("since", "0"))))
         elif route == "/api/screens":
             self.send_json({"ok": True, "screens": screens()})
         elif route == "/api/screen.jpg":
             crop = tuple(int(value) if value else None for value in (self.q1("x"), self.q1("y"), self.q1("crop_w"), self.q1("crop_h")))
-            self.send_bytes(screenshot(int(self.q1("monitor", "-1")), int(self.q1("w", "1280")), *crop), "image/jpeg")
+            quality = int(self.q1("quality", self.q1("bitrate", "92")))
+            self.send_bytes(screenshot(int(self.q1("monitor", "-1")), int(self.q1("w", "1280")), *crop, quality), "image/jpeg")
+        elif route == "/api/audio.wav":
+            try:
+                self.send_bytes(audio.capture_wav(int(self.q1("ms", "1000"))), "audio/wav")
+            except RuntimeError as exc:
+                self.send_json({"ok": False, "error": "audio_not_supported", "message": str(exc)[:300]}, 501)
         elif route == "/api/dsh/stream":
             self._stream(self.valid_sid(self.q1("sid")))
         elif route == "/api/dsh/plugins":
@@ -1198,6 +1691,12 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_bytes(("\n".join(lines) + "\n").encode(), "text/plain; version=0.0.4")
             else:
                 self.send_json(snapshot)
+        elif route == "/api/phone/commands":
+            self.send_json({"ok": True, "commands": PHONE.poll(device=self.q1("device"))})
+        elif route == "/api/phone/status":
+            self.send_json({"ok": True, **PHONE.status()})
+        elif route == "/api/phone/result":
+            self.send_json({"ok": True, "result": PHONE.wait_result(self.q1("id"), self.q1("wait", "0"))})
         else:
             self.send_json({"ok": False, "error": "not_found"}, 404)
 
@@ -1260,7 +1759,41 @@ class Handler(BaseHTTPRequestHandler):
             self.send_json({"ok": True, "text": stt(self.rfile.read(length))})
             return
         data = self.body()
-        if route == "/api/backend":
+        if route == "/api/pair/code":
+            ttl = max(15.0, min(600.0, float(data.get("ttl", 120))))
+            pairing = SECURITY.create_pairing(ttl)
+            self.send_json({"ok": True, "token": pairing["token"], "expiresIn": int(pairing["ttl"])})
+            return
+        if route == "/api/auth/logout":
+            credential = getattr(self, "access_token", "") or self.headers.get("X-Bridge-Token", "")
+            revoked = SECURITY.revoke_token(credential)
+            self.send_json({"ok": True, "revoked": revoked,
+                            "note": "" if revoked else "master token cannot be revoked here"})
+            return
+        if route == "/api/auth/password":
+            username = str(data.get("username", "")).strip()
+            password = str(data.get("password", ""))
+            if not username or len(password) < 8:
+                raise ValueError("username required and password must be at least 8 characters")
+            SECURITY.set_password(username, password)
+            self.send_json({"ok": True, "username": username})
+            return
+        if route == "/api/stt/chunk":
+            self.send_json(STT_SESSIONS.accept(str(data.get("id", "")), base64_decode(str(data.get("data", ""))), bool(data.get("final"))))
+        elif route == "/api/tts":
+            self.send_bytes(content.tts_wav(str(data.get("text", "")), str(data.get("voice", "")), int(data.get("rate", 0))), "audio/wav")
+        elif route == "/api/diff":
+            self.send_json({"ok": True, "diff": content.unified_diff(str(data.get("before", "")), str(data.get("after", "")),
+                                                                         str(data.get("name", "text")))})
+        elif route == "/api/templates":
+            self.send_json({"ok": True, "item": TEMPLATES.add(str(data.get("title", "")), str(data.get("text", "")))}, 201)
+        elif route == "/api/templates/delete":
+            TEMPLATES.delete(str(data.get("id", "")))
+            self.send_json({"ok": True})
+        elif route == "/api/system/autostart":
+            system.autostart_set(bool(data.get("enabled")))
+            self.send_json({"ok": True, "enabled": system.autostart_get()})
+        elif route == "/api/backend":
             _set_backend(str(data.get("backend", "")))
             self.send_json({"ok": True, "backend": ACTIVE_BACKEND})
         elif route == "/api/launch":
@@ -1358,6 +1891,48 @@ class Handler(BaseHTTPRequestHandler):
             self.send_json({"ok": True, "result": result})
         elif route == "/api/dsh/plugin":
             self.send_json({"ok": True, "result": dshapi.plugin_set_bundle(str(data.get("name", "")), bool(data.get("on")))})
+        elif route == "/api/devices":
+            self.send_json({"ok": True, "device": SECURITY.create(str(data.get("name", "Device")), bool(data.get("readonly")))}, 201)
+        elif route == "/api/devices/revoke":
+            SECURITY.revoke(str(data.get("id", "")))
+            self.send_json({"ok": True})
+        elif route == "/api/security/totp":
+            enabled = bool(data.get("enabled"))
+            secret = SECURITY.set_totp(enabled, str(data.get("secret", "")))
+            self.send_json({"ok": True, "enabled": enabled, "secret": secret})
+        elif route == "/api/windows/action":
+            windowmgr.action(int(data.get("id", 0)), str(data.get("action", "focus")))
+            self.send_json({"ok": True})
+        elif route == "/api/apps/launch":
+            self.send_json({"ok": True, **windowmgr.launch(str(data.get("app", "")), str(data.get("path", "")))})
+        elif route == "/api/clipboard":
+            text = str(data.get("text", ""))
+            if len(text.encode("utf-8")) > 4 * 1024 * 1024:
+                raise ValueError("Clipboard text exceeds 4MB")
+            CLIPBOARD.set(text)
+            self.send_json({"ok": True, "length": len(text)})
+        elif route == "/api/transfers":
+            if data.get("direction") == "download":
+                source = _require_allowed_path(Path(str(data.get("path", ""))))
+                task = TRANSFERS.add_download(str(source))
+            else:
+                task = TRANSFERS.add_upload(str(data.get("name", "upload.bin")), base64_decode(str(data.get("data", ""))))
+            self.send_json({"ok": True, "task": task}, 202)
+        elif route == "/api/transfers/cancel":
+            self.send_json({"ok": True, "task": TRANSFERS.cancel(str(data.get("id", "")))})
+        elif route == "/api/terminal/open":
+            self.send_json({"ok": True, **TERMINAL.start(str(data.get("shell", "cmd")), str(data.get("id", "")),
+                                                        int(data.get("cols", 120)), int(data.get("rows", 30)))})
+        elif route == "/api/terminal/write":
+            TERMINAL.get(str(data.get("id", ""))).write(str(data.get("data", "")), bool(data.get("echo")))
+            self.send_json({"ok": True})
+        elif route == "/api/terminal/resize":
+            session = TERMINAL.get(str(data.get("id", "")))
+            session.resize(int(data.get("cols", 120)), int(data.get("rows", 30)))
+            self.send_json({"ok": True, **session.public()})
+        elif route == "/api/terminal/close":
+            TERMINAL.close(str(data.get("id", "")))
+            self.send_json({"ok": True})
         elif route == "/api/shell/open":
             SHELL.start(str(data.get("shell", "cmd")))
             self.send_json({"ok": True, "shell": SHELL.kind})
@@ -1371,6 +1946,9 @@ class Handler(BaseHTTPRequestHandler):
             SHELL.close()
             self.send_json({"ok": True})
         elif route == "/api/power":
+            if data.get("confirm") is not True:
+                self.send_json({"ok": False, "error": "confirmation_required"}, 400)
+                return
             action = str(data.get("action", ""))
             power_action(action)
             self.send_json({"ok": True, "action": action})
@@ -1383,6 +1961,15 @@ class Handler(BaseHTTPRequestHandler):
         elif route == "/api/wol":
             send_wol(str(data.get("mac", "")), str(data.get("broadcast", "255.255.255.255")))
             self.send_json({"ok": True})
+        elif route == "/api/phone/command":
+            action = str(data.get("action", ""))
+            if action not in {"tap", "swipe", "key", "text", "open", "url", "toast",
+                              "vibrate", "volume", "clipboard_set"}:
+                raise ValueError("Unsupported phone action")
+            self.send_json({"ok": True, **PHONE.enqueue(action, data)})
+        elif route == "/api/phone/result":
+            accepted = PHONE.result(str(data.get("id", "")), bool(data.get("ok")), data.get("result"), str(data.get("error", "")))
+            self.send_json({"ok": True, "accepted": accepted})
         else:
             self.send_json({"ok": False, "error": "not_found"}, 404)
 
@@ -1393,7 +1980,18 @@ class Handler(BaseHTTPRequestHandler):
         if not text.strip() and not data.get("images") and not data.get("files"):
             raise ValueError("Message is empty")
         sid = str(data.get("sid", ""))
-        request_id = str(data.get("requestId", ""))[:100]
+        raw_request_id = data.get("requestId", "")
+        if raw_request_id is None:
+            raw_request_id = ""
+        if not isinstance(raw_request_id, str):
+            raise ValueError("Invalid requestId")
+        if len(raw_request_id) > 100:
+            raise ValueError("Invalid requestId")
+        request_id = raw_request_id
+        if request_id and not REQUEST_ID_RE.fullmatch(request_id):
+            raise ValueError("Invalid requestId")
+        if not request_id:
+            request_id = uuid.uuid4().hex
         if sid:
             self.valid_sid(sid)
             cached = DEDUP.get(sid, request_id) if request_id else None
@@ -1460,41 +2058,87 @@ class Handler(BaseHTTPRequestHandler):
                 previous.set()
             stop = threading.Event()
             _STREAMS[sid] = stop
-        METRICS.count("sse_connections_active")
-        self.send_response(200)
-        self.send_header("Content-Type", "text/event-stream")
-        self.send_header("Cache-Control", "no-cache")
-        self.send_header("Connection", "keep-alive")
-        self.end_headers()
-        events: queue.Queue[dict[str, Any] | Exception] = queue.Queue(maxsize=256)
-        def reader() -> None:
-            try:
-                source = kimibackend.follow(sid) if _is_kimi(sid) else dshstream.follow(sid)
-                for frame in source:
-                    if stop.is_set():
-                        break
-                    encoded = json.dumps(frame, ensure_ascii=False)
-                    if len(encoded.encode("utf-8")) > 262144:
-                        frame = {"type": "error", "error": "Stream frame exceeds 256KB"}
-                    events.put(frame)
-            except Exception as exc:
-                events.put(exc)
-            else:
-                if not stop.is_set():
-                    events.put(dshapi.DshError("DSH stream ended"))
-        thread = threading.Thread(target=reader, name=f"sse-{sid}", daemon=True)
-        thread.start()
+        metrics = METRICS
+        metrics.count("sse_connections_active")
         try:
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.send_header("Cache-Control", "no-cache")
+            self.send_header("Connection", "keep-alive")
+            self.end_headers()
+            events: queue.Queue[dict[str, Any] | Exception] = queue.Queue(maxsize=256)
+
+            def offer(item: dict[str, Any] | Exception) -> bool:
+                # Never block a stopping reader on a full queue: its generator
+                # finally is what terminates the native child process.
+                while not stop.is_set():
+                    try:
+                        events.put(item, timeout=0.2)
+                        return True
+                    except queue.Full:
+                        continue
+                return False
+
+            def reader() -> None:
+                source = None
+                try:
+                    source = kimibackend.follow(sid) if _is_kimi(sid) else dshstream.follow(sid, stop)
+                    for frame in source:
+                        if stop.is_set():
+                            break
+                        encoded = json.dumps(frame, ensure_ascii=False)
+                        if len(encoded.encode("utf-8")) > 262144:
+                            frame = {"type": "error", "error": "Stream frame exceeds 256KB"}
+                        if not offer(frame):
+                            break
+                except Exception as exc:
+                    offer(exc)
+                else:
+                    if not stop.is_set():
+                        offer(dshapi.DshError("DSH stream ended"))
+                finally:
+                    if source is not None:
+                        try:
+                            source.close()
+                        except Exception:
+                            pass
+            thread = threading.Thread(target=reader, name=f"sse-{sid}", daemon=True)
+            thread.start()
+            with _STREAMS_LOCK:
+                _STREAM_READERS[id(stop)] = thread
+        except BaseException:
+            # send_response / thread.start() failed before the streaming loop:
+            # release the gauge and stream registry just like the normal path.
+            stop.set()
+            self.close_connection = True
+            with _STREAMS_LOCK:
+                _STREAM_READERS.pop(id(stop), None)
+                if _STREAMS.get(sid) is stop:
+                    del _STREAMS[sid]
+            metrics.count("sse_connections_active", -1)
+            raise
+        try:
+            last_keepalive = time.monotonic()
             while not stop.is_set():
                 try:
-                    frame = events.get(timeout=15)
+                    frame = events.get(timeout=0.5)
                 except queue.Empty:
-                    self.wfile.write(b": keep-alive\n\n")
-                    self.wfile.flush()
+                    # Poll the socket so a closed client is noticed within
+                    # half a second instead of waiting for the keep-alive write.
+                    if _peer_closed(self.connection):
+                        break
+                    if time.monotonic() - last_keepalive >= 15:
+                        self.wfile.write(b": keep-alive\n\n")
+                        self.wfile.flush()
+                        last_keepalive = time.monotonic()
                     continue
-                if isinstance(frame, Exception):
+                disconnected = isinstance(frame, Exception)
+                if disconnected:
                     frame = {"type": "error", "error": "dsh_stream_disconnected"}
+                if frame.get("type") == "error":
+                    NOTIFICATIONS.add("error", "会话流已断开", {"sid": sid, "error": frame.get("error", "")})
                 if frame.get("type") == "turn/end":
+                    NOTIFICATIONS.add("task_done", "会话任务已完成", {"sid": sid})
                     with _PENDING_LOCK:
                         if _PENDING.get(sid):
                             _PENDING[sid].pop(0)
@@ -1503,15 +2147,17 @@ class Handler(BaseHTTPRequestHandler):
                     _refresh_history_bg(sid)
                 self.wfile.write(("data: " + json.dumps(frame, ensure_ascii=False) + "\n\n").encode("utf-8"))
                 self.wfile.flush()
-                if isinstance(frame, Exception):
+                last_keepalive = time.monotonic()
+                if disconnected:
                     break
         finally:
             stop.set()
             self.close_connection = True
             with _STREAMS_LOCK:
+                _STREAM_READERS.pop(id(stop), None)
                 if _STREAMS.get(sid) is stop:
                     del _STREAMS[sid]
-            METRICS.count("sse_connections_active", -1)
+            metrics.count("sse_connections_active", -1)
             thread.join(timeout=5)
 
     def _pair_data(self) -> None:
@@ -1521,13 +2167,95 @@ class Handler(BaseHTTPRequestHandler):
             url = tunnel.read_text(encoding="utf-8").strip().rstrip("/")
             if url.startswith("https://"):
                 servers.append(url)
-        payload = {"type": "dsh-remote-pair", "v": 1, "token": TOKEN, "servers": servers}
-        self.send_json({"ok": True, "servers": servers, "token": TOKEN, "payload": json.dumps(payload, ensure_ascii=False),
-                        "qr": qrcodegen.QrCode(json.dumps(payload, ensure_ascii=False)).data_uri()})
+        pairing = SECURITY.create_pairing(300)
+        token = pairing["token"]
+        # The QR carries a single-use pairing token, never the master token.
+        payload = {"type": "dsh-remote-pair", "v": 1, "token": token, "once": True, "servers": servers}
+        encoded = json.dumps(payload, ensure_ascii=False)
+        self.send_json({"ok": True, "servers": servers, "token": token, "oneTime": True,
+                        "expiresIn": int(pairing["ttl"]), "payload": encoded,
+                        "qr": qrcodegen.QrCode(encoded).data_uri()})
+
+    def _pair_exchange(self) -> None:
+        """Burn a one-time pairing token and issue a revocable device token."""
+        if self.command != "POST":
+            self.send_json({"ok": False, "error": "method_not_allowed"}, 405)
+            return
+        ip = self.client_key()
+        if not LIMITER.allowed(ip):
+            self.send_json({"ok": False, "error": "rate_limited"}, 429)
+            return
+        data = self.body()
+        supplied = str(data.get("token", "")) or self.headers.get("X-Bridge-Token", "")
+        if not supplied or not SECURITY.consume_pairing(supplied):
+            LIMITER.failed_auth(ip)
+            self.send_json({"ok": False, "error": "invalid_or_expired_pairing_token"}, 401)
+            return
+        name = str(data.get("name", "Paired device"))[:100] or "Paired device"
+        device = SECURITY.create(name, False, admin=True)
+        token = device.pop("token")
+        self.send_json({"ok": True, "token": token, "device": device, "role": "admin"})
+
+    def _auth_endpoint(self, route: str) -> None:
+        """Username/password or email/SMS verification-code login."""
+        if self.command != "POST":
+            self.send_json({"ok": False, "error": "method_not_allowed"}, 405)
+            return
+        ip = self.client_key()
+        if not LIMITER.allowed(ip):
+            self.send_json({"ok": False, "error": "rate_limited"}, 429)
+            return
+        data = self.body()
+        if route == "/api/auth/code":
+            channel = str(data.get("channel", "email"))
+            target = str(data.get("target", "")).strip()
+            if not target or len(target) > 200:
+                raise ValueError("target required")
+            # Codes may only go to the server-configured owner targets — never
+            # to an address the caller picked (that would be open registration).
+            allowed = auth_targets()
+            if not allowed or target.casefold() not in allowed:
+                self.send_json({"ok": False, "error": "target_not_allowed"}, 403)
+                return
+            if not SECURITY.reserve_code_slot(target):
+                self.send_json({"ok": False, "error": "code_too_frequent"}, 429)
+                return
+            try:
+                code = SECURITY.create_code(target, 300)
+                otpdelivery.send_code(channel, target, code)
+            except ValueError as exc:
+                SECURITY.clear_code(target)
+                SECURITY.release_code_slot(target)
+                self.send_json({"ok": False, "error": str(exc)}, 400)
+                return
+            except Exception:
+                SECURITY.clear_code(target)
+                SECURITY.release_code_slot(target)
+                self.send_json({"ok": False, "error": "delivery_failed"}, 502)
+                return
+            self.send_json({"ok": True, "sent": True, "expiresIn": 300})
+            return
+        if not LIMITER.attempt(ip):
+            self.send_json({"ok": False, "error": "rate_limited"}, 429)
+            return
+        if "password" in data:
+            ok = SECURITY.check_password(str(data.get("username", "")), str(data.get("password", "")))
+        elif "code" in data:
+            ok = SECURITY.consume_code(str(data.get("target", "")), str(data.get("code", "")))
+        else:
+            ok = False
+        if not ok:
+            self.send_json({"ok": False, "error": "invalid_credentials"}, 401)
+            return
+        LIMITER.succeeded(ip)
+        name = str(data.get("name") or data.get("username") or "Login")[:100] or "Login"
+        device = SECURITY.create(name, False, admin=True)
+        token = device.pop("token")
+        self.send_json({"ok": True, "token": token, "device": device, "role": "admin"})
 
     def _pair_page(self) -> None:
         page = """<!doctype html><html lang=zh-CN><head><meta charset=utf-8><meta name=viewport content='width=device-width,initial-scale=1'>
-<title>DSH Remote 配对</title><style>body{font:16px system-ui;background:#f4f6fa;color:#172033;max-width:680px;margin:40px auto;padding:20px}section{background:white;border-radius:20px;padding:28px;box-shadow:0 8px 30px #2341}img{display:block;width:min(100%,360px);margin:20px auto}code,button{font:inherit}code{display:block;overflow-wrap:anywhere;background:#eef2f8;padding:12px;border-radius:8px;margin:8px 0}button{border:0;background:#356fe5;color:white;padding:12px 18px;border-radius:10px;margin:5px;cursor:pointer}input{width:100%;padding:10px;box-sizing:border-box}</style></head><body><section><h1>DSH Remote</h1><p>在 Android 客户端中选择“扫码连接”，或复制服务器地址和令牌。</p><img id=qr alt=配对二维码><div id=servers></div><h3>令牌</h3><code id=token></code><button onclick=copyToken()>复制令牌</button><p>请勿将二维码或令牌发送给不受信任的人。</p></section><script>
+<title>DSH Remote 配对</title><style>body{font:16px system-ui;background:#f4f6fa;color:#172033;max-width:680px;margin:40px auto;padding:20px}section{background:white;border-radius:20px;padding:28px;box-shadow:0 8px 30px #2341}img{display:block;width:min(100%,360px);margin:20px auto}code,button{font:inherit}code{display:block;overflow-wrap:anywhere;background:#eef2f8;padding:12px;border-radius:8px;margin:8px 0}button{border:0;background:#356fe5;color:white;padding:12px 18px;border-radius:10px;margin:5px;cursor:pointer}input{width:100%;padding:10px;box-sizing:border-box}</style></head><body><section><h1>DSH Remote</h1><p>在 Android 客户端中选择“扫码连接”，或复制服务器地址和令牌。</p><img id=qr alt=配对二维码><div id=servers></div><h3>令牌</h3><code id=token></code><button onclick=copyToken()>复制令牌</button><p>令牌一次一密，仅可使用一次；过期请刷新本页重新配对。</p></section><script>
 let token='';async function load(){let r=await fetch('?data=1');let d=await r.json();token=d.token;document.getElementById('qr').src=d.qr;document.getElementById('token').textContent=token;for(const s of d.servers){let c=document.createElement('code');c.textContent=s;document.getElementById('servers').appendChild(c);let b=document.createElement('button');b.textContent='复制服务器地址';b.onclick=()=>navigator.clipboard.writeText(s);document.getElementById('servers').appendChild(b)}}function copyToken(){navigator.clipboard.writeText(token)}load().catch(e=>document.body.textContent=e)</script></body></html>"""
         self.send_bytes(page.encode("utf-8"), "text/html; charset=utf-8")
 
@@ -1552,7 +2280,9 @@ def base64_decode(value: str) -> bytes:
 def configure_logging() -> None:
     logger = logging.getLogger("bridge")
     logger.setLevel(logging.INFO)
-    handler = RotatingFileHandler(HERE / "bridge.out.log", maxBytes=5 * 1024 * 1024, backupCount=3, encoding="utf-8")
+    path = Path(os.environ["DSH_LOG_FILE"]) if os.environ.get("DSH_LOG_FILE") else HERE / "bridge.out.log"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    handler = RotatingFileHandler(path, maxBytes=5 * 1024 * 1024, backupCount=3, encoding="utf-8")
     handler.setFormatter(logging.Formatter("%(message)s"))
     logger.addHandler(handler)
 
@@ -1585,12 +2315,30 @@ def _atomic_text(path: Path, text: str) -> None:
 
 def main() -> None:
     configure_logging()
+    netinfo.warm()
     if os.environ.get("DSH_FREELANE") == "1" and (HERE / "freelane.py").is_file():
         subprocess.Popen([sys.executable, str(HERE / "freelane.py")], creationflags=CREATE_NO_WINDOW)
     start_tunnel()
     _init_rpc_cache()
     _prewarm_caches()
     server = BridgeServer(("0.0.0.0", PORT), Handler)
+    if os.environ.get("DSH_MDNS", "1") != "0":
+        try:
+            endpoints = local_endpoints()
+            MDNS.address = endpoints[0]["ip"] if endpoints else "127.0.0.1"
+            MDNS.start()
+        except OSError:
+            pass
+    udp_discovery: udpdiscovery.UdpDiscovery | None = None
+    if os.environ.get("DSH_UDP", "1") != "0":
+        try:
+            udp_port = int(os.environ.get("DSH_UDP_PORT", str(udpdiscovery.DEFAULT_PORT)))
+            udp_discovery = udpdiscovery.UdpDiscovery(udp_port, _udp_announce, allow=_lan_source_allowed)
+            udp_discovery.start()
+        except OSError:
+            udp_discovery = None
+    if os.environ.get("DSH_TRAY", "1") != "0":
+        TRAY.start()
     def stop(_signum: int = 0, _frame: Any = None) -> None:
         threading.Thread(target=server.shutdown, daemon=True).start()
     signal.signal(signal.SIGTERM, stop)
@@ -1601,7 +2349,13 @@ def main() -> None:
     except KeyboardInterrupt:
         pass
     finally:
+        _stop_all_streams()
+        MDNS.stop()
+        if udp_discovery is not None:
+            udp_discovery.stop()
+        TRAY.stop()
         SHELL.close()
+        TERMINAL.close_all()
         kimibackend.KIMI.stop()
         server.server_close()
 

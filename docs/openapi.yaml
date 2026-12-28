@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: DSH Remote Bridge API
-  version: 1.1.0
+  version: 1.2.3
   description: Local Windows bridge for DSH sessions and remote computer control.
 servers:
   - url: http://127.0.0.1:8770
@@ -331,7 +331,7 @@ paths:
       responses: { '200': { $ref: '#/components/responses/Json' }, default: { $ref: '#/components/responses/Error' } }
   /api/files/raw:
     get:
-      parameters: [{ name: root, in: query, required: true, schema: { type: string } }, { name: path, in: query, required: true, schema: { type: string } }]
+      parameters: [{ name: root, in: query, required: false, description: 'Optional narrowing root; the server-side DSH_FILE_ROOTS allowlist is authoritative and default-deny', schema: { type: string } }, { name: path, in: query, required: true, schema: { type: string } }]
       responses: { '200': { description: File bytes, content: { application/octet-stream: {} } }, '403': { $ref: '#/components/responses/Error' } }
   /api/files/stat:
     get:
@@ -387,5 +387,101 @@ paths:
   /pair:
     get:
       security: []
-      description: Loopback-only pairing page. Add ?data=1 for JSON and QR SVG.
+      description: Loopback-only pairing page. Add ?data=1 for JSON and QR SVG. The returned token is a single-use pairing token (also flagged `once` in the payload), not the master token.
       responses: { '200': { description: Pairing HTML or JSON }, '403': { $ref: '#/components/responses/Error' } }
+  /api/pair/exchange:
+    post:
+      security: []
+      description: Burn a one-time pairing token (X-Bridge-Token header) and receive a revocable device token.
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                name: { type: string }
+                platform: { type: string, examples: [android, harmony] }
+      responses:
+        '200':
+          description: Device token
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [ok, token]
+                properties:
+                  ok: { const: true }
+                  token: { type: string }
+                  role: { const: admin }
+        '401': { $ref: '#/components/responses/Error' }
+  /api/pair/code:
+    post:
+      description: Mint an extra one-time pairing token (for NFC labels or manual entry).
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                ttl: { type: number, default: 120, minimum: 15, maximum: 600 }
+      responses: { '200': { $ref: '#/components/responses/Json' }, default: { $ref: '#/components/responses/Error' } }
+  /api/auth/password:
+    post:
+      description: Admin only. Set the username/password login (stored as a salted PBKDF2-HMAC-SHA256 hash).
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [username, password]
+              properties:
+                username: { type: string }
+                password: { type: string, minLength: 8 }
+      responses: { '200': { $ref: '#/components/responses/Json' }, default: { $ref: '#/components/responses/Error' } }
+  /api/auth/login:
+    post:
+      security: []
+      description: Login with username+password, or target+code (code from /api/auth/code). Returns a revocable admin device token.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                username: { type: string }
+                password: { type: string }
+                target: { type: string }
+                code: { type: string, pattern: '^[0-9]{6}$' }
+                name: { type: string }
+                platform: { type: string }
+      responses:
+        '200': { $ref: '#/components/responses/Json' }
+        '401': { $ref: '#/components/responses/Error' }
+  /api/auth/code:
+    post:
+      security: []
+      description: Send a single-use 6-digit verification code via configured email (SMTP) or SMS webhook.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [channel, target]
+              properties:
+                channel: { type: string, enum: [email, sms] }
+                target: { type: string }
+      responses: { '200': { $ref: '#/components/responses/Json' }, default: { $ref: '#/components/responses/Error' } }
+  /api/auth/info:
+    get:
+      security: []
+      description: Which login methods are configured.
+      responses: { '200': { $ref: '#/components/responses/Json' } }
+  /api/auth/logout:
+    post:
+      description: Destroy (revoke) the device token that authenticated this request.
+      responses: { '200': { $ref: '#/components/responses/Json' } }

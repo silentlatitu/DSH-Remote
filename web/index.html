@@ -1,0 +1,127 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="referrer" content="no-referrer">
+<meta name="robots" content="noindex,nofollow">
+<meta name="color-scheme" content="light dark">
+<meta name="theme-color" content="#f2f4f8" media="(prefers-color-scheme: light)">
+<meta name="theme-color" content="#0b1220" media="(prefers-color-scheme: dark)">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="apple-mobile-web-app-title" content="DSH Remote">
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self'; manifest-src 'self'; base-uri 'none'; form-action 'none'; object-src 'none'">
+<link rel="manifest" href="/m/manifest.webmanifest">
+<link rel="icon" href="/m/icon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="/m/style.css">
+<title>DSH Remote</title>
+</head>
+<body>
+
+<section id="insecure" class="screen" hidden>
+  <div class="brand">
+    <div class="logo" aria-hidden="true">!</div>
+    <div class="brand-text">
+      <h1 data-i18n="insecureTitle">必须通过 HTTPS 访问</h1>
+      <p class="sub" data-i18n="insecureShort">仅经 HTTPS 隧道访问</p>
+    </div>
+    <button class="icon-btn lang-toggle" type="button" aria-label="Switch language">EN</button>
+  </div>
+  <div class="card warn">
+    <p data-i18n="insecureBody"></p>
+    <p class="hint" data-i18n="insecureHint"></p>
+  </div>
+  <p class="foot" data-i18n="insecureFoot"></p>
+</section>
+
+<section id="login" class="screen" hidden>
+  <div class="brand">
+    <div class="logo" aria-hidden="true">DSH</div>
+    <div class="brand-text">
+      <h1>DSH Remote</h1>
+      <p class="sub" data-i18n="tagline"></p>
+    </div>
+    <button class="icon-btn lang-toggle" type="button" aria-label="Switch language">EN</button>
+  </div>
+  <div class="card">
+    <p class="card-title" data-i18n="loginSubtitle"></p>
+    <div class="tabs" role="tablist">
+      <button class="tab" type="button" role="tab" data-tab="token" data-i18n="tabToken"></button>
+      <button class="tab" type="button" role="tab" data-tab="password" data-i18n="tabPassword"></button>
+      <button class="tab" type="button" role="tab" data-tab="code" data-i18n="tabCode"></button>
+    </div>
+    <form id="tokenForm" class="panel" data-panel="token" autocomplete="off" novalidate>
+      <label for="tokenInput" data-i18n="tokenLabel"></label>
+      <input id="tokenInput" name="token" type="password" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false" data-i18n-ph="tokenPh">
+      <p class="hint" data-i18n="tokenHelp"></p>
+      <button class="btn primary" type="submit" data-i18n="tokenBtn"></button>
+    </form>
+    <form id="passwordForm" class="panel" data-panel="password" autocomplete="on" novalidate hidden>
+      <label for="loginUser" data-i18n="userLabel"></label>
+      <input id="loginUser" name="username" type="text" autocomplete="username" autocapitalize="off" autocorrect="off" spellcheck="false" data-i18n-ph="userPh">
+      <label for="loginPassword" data-i18n="passLabel"></label>
+      <input id="loginPassword" name="password" type="password" autocomplete="current-password" data-i18n-ph="passPh">
+      <button class="btn primary" type="submit" data-i18n="passwordBtn"></button>
+    </form>
+    <form id="codeForm" class="panel" data-panel="code" autocomplete="off" novalidate hidden>
+      <label for="codeTarget" data-i18n="codeTargetLabel"></label>
+      <input id="codeTarget" name="target" type="text" autocomplete="username" autocapitalize="off" autocorrect="off" spellcheck="false" data-i18n-ph="codeTargetPh">
+      <label for="codeChannel" data-i18n="codeChannelLabel"></label>
+      <select id="codeChannel" name="channel">
+        <option value="email" data-i18n="channelEmail"></option>
+        <option value="sms" data-i18n="channelSms"></option>
+      </select>
+      <button id="sendCodeBtn" class="btn ghost" type="button" data-i18n="sendCodeBtn"></button>
+      <label for="codeInput" data-i18n="codeLabel"></label>
+      <input id="codeInput" name="code" type="text" inputmode="numeric" autocomplete="one-time-code" data-i18n-ph="codePh">
+      <button class="btn primary" type="submit" data-i18n="codeBtn"></button>
+      <p class="hint" data-i18n="codeHelp"></p>
+    </form>
+    <p id="loginMsg" class="notice" role="alert"></p>
+  </div>
+  <p class="foot" data-i18n="footerNote"></p>
+</section>
+
+<div id="app" hidden>
+  <header class="topbar">
+    <button id="backBtn" class="icon-btn" type="button" hidden data-i18n-aria="back">←</button>
+    <div class="titles">
+      <strong id="headerTitle"></strong>
+      <span id="streamPill" class="pill" hidden></span>
+    </div>
+    <button id="refreshBtn" class="icon-btn" type="button" data-i18n-aria="refresh">↻</button>
+    <button class="icon-btn lang-toggle" type="button" aria-label="Switch language">EN</button>
+    <button id="logoutBtn" class="icon-btn" type="button" data-i18n-aria="logout">⏻</button>
+  </header>
+  <main id="main">
+    <section id="sessionsView">
+      <p id="sessionsMsg" class="hint" role="status"></p>
+      <button id="retrySessions" class="btn ghost small" type="button" data-i18n="retry" hidden></button>
+      <p id="sessionsEmpty" class="empty" data-i18n="sessionsEmpty" hidden></p>
+      <ul id="sessionList" class="sessions"></ul>
+      <p class="foot" data-i18n="footerNote"></p>
+    </section>
+    <section id="chatView" hidden>
+      <div class="chat-head">
+        <h2 id="chatTitle" class="chat-title"></h2>
+        <div id="chatMeta" class="chat-meta"></div>
+      </div>
+      <p id="chatMore" class="hint center" data-i18n="chatMoreNote" hidden></p>
+      <p id="chatEmpty" class="empty" data-i18n="chatNoMessages" hidden></p>
+      <div id="messages" class="messages" aria-live="polite"></div>
+      <p id="chatMsg" class="notice" role="alert"></p>
+    </section>
+  </main>
+  <form id="composer" class="composer" hidden novalidate>
+    <textarea id="input" rows="1" maxlength="65536" data-i18n-ph="composerPh" enterkeyhint="enter"></textarea>
+    <button id="sendBtn" class="btn primary" type="submit"></button>
+  </form>
+</div>
+
+<noscript>
+  <div class="screen"><div class="card warn">DSH Remote 需要启用 JavaScript 才能使用。 / DSH Remote requires JavaScript.</div></div>
+</noscript>
+<script src="/m/app.js" defer></script>
+</body>
+</html>
