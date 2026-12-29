@@ -267,6 +267,45 @@ class DshApiTests(unittest.TestCase):
         rpc.assert_not_called()
         self.assertIs(caught.exception, error)
 
+    def test_select_permission_prefers_permission_presets_set_rpc(self) -> None:
+        with mock.patch.object(dshapi, "rpc", return_value={"currentValue": "workspace-write"}) as rpc:
+            value = dshapi.select_permission("session-123", "workspace-write")
+        self.assertEqual(value, {"currentValue": "workspace-write"})
+        rpc.assert_called_once_with("permissionPresets/set", {
+            "request": {"sessionId": "session-123", "preset": "workspace-write"},
+        })
+
+    def test_select_permission_falls_back_to_agent_scoped_command(self) -> None:
+        missing = dshapi.DshError("DSH RPC HTTP 404", "not_found")
+        result = {"commandId": "cmd-1", "result": {"kind": "success", "text": "preset workspace-write"}}
+        with mock.patch.object(dshapi, "rpc", side_effect=[missing, result]) as rpc:
+            self.assertEqual(dshapi.select_permission("session-123", "workspace-write"), result)
+        self.assertEqual(rpc.call_args_list, [
+            mock.call("permissionPresets/set", {"request": {"sessionId": "session-123", "preset": "workspace-write"}}),
+            mock.call("commands/execute", {
+                "agentId": "session-123", "line": "/permission workspace-write", "submittedAttachments": [],
+            }),
+        ])
+
+    def test_select_permission_falls_back_to_legacy_command_shape(self) -> None:
+        missing = dshapi.DshError("DSH RPC HTTP 404", "not_found")
+        shape = dshapi.DshError('typert gateway: commands/execute: args fields do not match the descriptor: '
+                                'missing "command"; unexpected "agentId", "line", "submittedAttachments"', "rpc_error")
+        result = {"commandId": "cmd-2", "result": {"kind": "success", "text": "preset workspace-write"}}
+        with mock.patch.object(dshapi, "rpc", side_effect=[missing, shape, result]) as rpc:
+            self.assertEqual(dshapi.select_permission("session-123", "workspace-write"), result)
+        self.assertEqual(rpc.call_args, mock.call("commands/execute", {
+            "sessionId": "session-123", "sid": "session-123", "command": "/permission workspace-write",
+        }))
+
+    def test_select_permission_does_not_swallow_real_errors(self) -> None:
+        error = dshapi.DshError('permission: no live session "session-123"', "rpc_error")
+        with mock.patch.object(dshapi, "rpc", side_effect=error) as rpc:
+            with self.assertRaises(dshapi.DshError) as caught:
+                dshapi.select_permission("session-123", "workspace-write")
+        self.assertIs(caught.exception, error)
+        rpc.assert_called_once()
+
     def test_messages_content_blocks(self) -> None:
         value = {"events": [{"id": "m1", "role": "assistant", "content": [{"type": "text", "text": "hello"}], "seq": 2}]}
         with mock.patch.object(dshapi, "rpc", return_value=value):

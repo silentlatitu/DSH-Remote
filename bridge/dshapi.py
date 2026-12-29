@@ -265,12 +265,18 @@ def rpc(method: str, args: dict[str, Any] | None = None, timeout: float | None =
     raise last_error or DshError("DSH RPC failed")
 
 
+def _descriptor_error(exc: DshError) -> bool:
+    """Whether an RPC error means this DSH does not accept the argument shape."""
+    message = str(exc)
+    return (exc.code == "not_found" or "args fields do not match" in message
+            or "missing" in message and "unexpected" in message)
+
+
 def _compat(method: str, modern: dict[str, Any], legacy: dict[str, Any] | None = None) -> Any:
     try:
         return rpc(method, modern)
     except DshError as exc:
-        descriptor_error = exc.code == "not_found" or "args fields do not match" in str(exc) or "missing" in str(exc) and "unexpected" in str(exc)
-        if legacy is None or not descriptor_error:
+        if legacy is None or not _descriptor_error(exc):
             raise
         return rpc(method, legacy)
 
@@ -604,6 +610,24 @@ def permission_catalog() -> Any:
 
 
 def select_permission(sid: str, preset: str) -> Any:
+    """Switch the permission preset of a live session.
+
+    DSH NEXT 2.0.28-next exposes ``permissionPresets/set``. Older builds take
+    the ``/permission`` slash command through ``commands/execute``; their
+    argument shape was ``{sessionId, sid, command}`` while the agent-scoped
+    descriptor now requires ``{agentId, line, submittedAttachments}`` with the
+    live session id as ``agentId``.
+    """
+    try:
+        return rpc("permissionPresets/set", {"request": {"sessionId": sid, "preset": preset}})
+    except DshError as exc:
+        if not _descriptor_error(exc):
+            raise
+    try:
+        return rpc("commands/execute", {"agentId": sid, "line": f"/permission {preset}", "submittedAttachments": []})
+    except DshError as exc:
+        if not _descriptor_error(exc):
+            raise
     return rpc("commands/execute", {"sessionId": sid, "sid": sid, "command": f"/permission {preset}"})
 
 
