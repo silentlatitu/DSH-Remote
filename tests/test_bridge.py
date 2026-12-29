@@ -343,6 +343,96 @@ class DshApiTests(unittest.TestCase):
             rows, _ = dshapi.messages("session-123")
         self.assertEqual([(row["role"], row["text"]) for row in rows], [("user", "hi"), ("assistant", "hello")])
 
+    @staticmethod
+    def _questionnaire_events(answer: dict | None = None, *, pending: bool = False) -> list[dict]:
+        questions = [
+            {"id": "deepseek", "header": "DeepSeek 与显卡", "question": "仍要下载吗？",
+             "options": [{"label": "仍下载（推荐）", "description": "照原话拉下来"},
+                         {"label": "只下 Qwen 4", "description": "跳过 DeepSeek"}]},
+            {"id": "location", "header": "模型存放位置", "question": "放哪里？", "multiSelect": True,
+             "options": [{"label": "全部放 F:"}, {"label": "放 NVMe"}]},
+        ]
+        arguments = json.dumps({"questions": questions}, ensure_ascii=False)
+        events = [
+            {"type": "event", "event": {"type": "assistant/message", "seq": 10, "time": 1000, "data": {"message": {
+                "role": "assistant", "id": "a1",
+                "content": [{"type": "reasoning", "text": "need to ask"},
+                            {"type": "tool-call", "id": "call_q", "name": "ask_user_question", "arguments": arguments}],
+            }}}},
+            {"type": "event", "event": {"type": "tool/call", "seq": 11, "time": 1001, "data": {
+                "callId": "call_q", "name": "ask_user_question", "arguments": arguments}}},
+        ]
+        if pending:
+            content = json.dumps({"pending": True, "callId": "call_q"})
+        elif answer is not None:
+            content = json.dumps(answer, ensure_ascii=False)
+        else:
+            return events
+        events.append({"type": "event", "event": {"type": "tool/result", "seq": 12, "time": 1002, "data": {"message": {
+            "role": "tool", "toolCallId": "call_q", "source": {"kind": "tool", "callId": "call_q"},
+            "content": [{"type": "text", "text": content}], "isError": False,
+        }}}})
+        return events
+
+    def test_messages_render_questionnaire_questions_options_and_answers(self) -> None:
+        events = self._questionnaire_events({"answers": [
+            {"id": "deepseek", "selected": ["只下 Qwen 4"]},
+            {"id": "location", "selected": ["全部放 F:"], "custom": "也放 D 盘？"},
+        ]})
+        with mock.patch.object(dshapi, "rpc", return_value={"records": events}):
+            rows, _ = dshapi.messages("session-123")
+        self.assertEqual(len(rows), 1)
+        message = rows[0]
+        self.assertEqual(message["role"], "assistant")
+        self.assertEqual([tool["name"] for tool in message["tools"]], ["ask_user_question"])
+        self.assertIn("📋 问卷", message["text"])
+        self.assertIn("DeepSeek 与显卡", message["text"])
+        self.assertIn("仍要下载吗？", message["text"])
+        self.assertIn("○ 仍下载（推荐） — 照原话拉下来", message["text"])
+        self.assertIn("（可多选）", message["text"])
+        self.assertIn("✅ 问卷已提交", message["text"])
+        self.assertIn("· DeepSeek 与显卡：只下 Qwen 4", message["text"])
+        self.assertIn("· 模型存放位置：全部放 F:；也放 D 盘？", message["text"])
+
+    def test_messages_render_questionnaire_late_reply_as_user_message(self) -> None:
+        events = self._questionnaire_events()
+        payload = {
+            "kind": "answer_to_pending_question", "tool": "ask_user_question", "callId": "call_q",
+            "questions": json.loads(events[1]["event"]["data"]["arguments"])["questions"],
+            "answers": [{"id": "deepseek", "selected": ["只下 Qwen 4"]},
+                        {"id": "location", "selected": [], "custom": "放 NVMe"}],
+        }
+        events.append({"type": "event", "event": {"type": "user/message", "seq": 20, "time": 2000, "data": {
+            "id": "u-reply", "role": "user", "source": {"kind": "user-question-reply", "callId": "call_q", "outcome": "answered"},
+            "content": [{"type": "text", "text": json.dumps(payload, ensure_ascii=False)}],
+        }}})
+        with mock.patch.object(dshapi, "rpc", return_value={"records": events}):
+            rows, _ = dshapi.messages("session-123")
+        self.assertEqual([row["role"] for row in rows], ["assistant", "user"])
+        self.assertIn("📋 问卷", rows[0]["text"])
+        self.assertIn("✅ 问卷已提交", rows[1]["text"])
+        self.assertIn("· DeepSeek 与显卡：只下 Qwen 4", rows[1]["text"])
+        self.assertIn("· 模型存放位置：放 NVMe", rows[1]["text"])
+        self.assertNotIn("answer_to_pending_question", rows[1]["text"])
+
+    def test_messages_questionnaire_pending_result_is_not_reported_as_answered(self) -> None:
+        events = self._questionnaire_events(pending=True)
+        with mock.patch.object(dshapi, "rpc", return_value={"records": events}):
+            rows, _ = dshapi.messages("session-123")
+        self.assertEqual(len(rows), 1)
+        self.assertIn("📋 问卷", rows[0]["text"])
+        self.assertNotIn("✅ 问卷已提交", rows[0]["text"])
+
+    def test_answer_question_uses_the_user_questions_remote(self) -> None:
+        answers = [{"id": "q1", "selected": ["A"]}]
+        with mock.patch.object(dshapi, "rpc", return_value=True) as rpc:
+            self.assertTrue(dshapi.answer_question("session-123", "call-1", answers))
+        rpc.assert_called_once_with("userQuestions/answer", {
+            "agentId": "session-123", "callId": "call-1", "answer": {"answers": answers},
+        })
+        with self.assertRaises(ValueError):
+            dshapi.answer_question("session-123", "call-1", "not-a-list")
+
     def test_rpc_envelope_and_error(self) -> None:
         with mock.patch.object(dshapi, "_credential", return_value="secret"), \
              mock.patch.object(dshapi, "discover_authority", return_value=("127.0.0.1", 1234)), \
@@ -568,7 +658,7 @@ class CacheTests(unittest.TestCase):
              mock.patch.object(dshapi, "messages", return_value=fresh):
             result = bridge._history_cached("session-123", 60)
         self.assertEqual(result["messages"][0]["text"], "fresh")
-        self.assertIn("history:v2:session-123:60:latest", cache.values)
+        self.assertIn("history:v3:session-123:60:latest", cache.values)
 
 
 class BridgeIntegrationTests(unittest.TestCase):
@@ -1024,6 +1114,20 @@ class BridgeIntegrationTests(unittest.TestCase):
             self.assertTrue(any('"delta"' in line for line in lines))
         connection.close()
 
+    def test_questionnaire_answer_endpoint_reports_acceptance(self) -> None:
+        answers = [{"id": "q1", "selected": ["A"]}]
+        with mock.patch.object(dshapi, "answer_question", return_value=False) as answer:
+            status, body = self.call("/api/dsh/questionnaire/answer", {
+                "sid": "session-123", "callId": "call-1", "answers": answers,
+            })
+        self.assertEqual(status, 200)
+        self.assertTrue(body["ok"])
+        self.assertFalse(body["accepted"])
+        answer.assert_called_once_with("session-123", "call-1", answers)
+        self.assertEqual(self.call("/api/dsh/questionnaire/answer", {
+            "sid": "session-123", "callId": "call-1", "answers": [],
+        })[0], 400)
+
     def assert_sse_disconnects(self, sid: str, effect) -> None:
         connection = http.client.HTTPConnection("127.0.0.1", self.port, timeout=2)
         metrics = bridge.Metrics()
@@ -1119,6 +1223,44 @@ class BridgeIntegrationTests(unittest.TestCase):
 
 
 class DshStreamFrameTests(unittest.TestCase):
+    def test_questionnaire_tool_call_and_result_frames_are_readable_text(self) -> None:
+        questions = [{"id": "deepseek", "header": "DeepSeek 与显卡", "question": "仍要下载吗？",
+                      "options": [{"label": "仍下载（推荐）"}, {"label": "只下 Qwen 4"}]}]
+        arguments = json.dumps({"questions": questions}, ensure_ascii=False)
+        call = dshstream._frame({"type": "event", "event": {"type": "tool/call", "data": {
+            "callId": "call_stream_q", "name": "ask_user_question", "arguments": arguments}}}, 7)
+        self.assertEqual(call["type"], "delta")
+        self.assertEqual(call["questionnaire"], "call")
+        self.assertEqual(call["seq"], 7)
+        self.assertIn("📋 问卷", call["text"])
+        self.assertIn("仍要下载吗？", call["text"])
+        self.assertIn("○ 只下 Qwen 4", call["text"])
+        result = dshstream._frame({"type": "event", "event": {"type": "tool/result", "data": {"message": {
+            "role": "tool", "toolCallId": "call_stream_q",
+            "content": [{"type": "text", "text": json.dumps(
+                {"answers": [{"id": "deepseek", "selected": ["只下 Qwen 4"]}]}, ensure_ascii=False)}],
+        }}}}, 8)
+        self.assertEqual(result["type"], "delta")
+        self.assertEqual(result["questionnaire"], "result")
+        self.assertIn("✅ 问卷已提交", result["text"])
+        self.assertIn("· DeepSeek 与显卡：只下 Qwen 4", result["text"])
+
+    def test_questionnaire_pending_result_keeps_tool_result_frame(self) -> None:
+        arguments = json.dumps({"questions": [{"id": "q", "question": "继续？", "options": [{"label": "是"}]}]})
+        dshstream._frame({"type": "event", "event": {"type": "tool/call", "data": {
+            "callId": "call_stream_pending", "name": "ask_user_question", "arguments": arguments}}}, 1)
+        frame = dshstream._frame({"type": "event", "event": {"type": "tool/result", "data": {"message": {
+            "role": "tool", "toolCallId": "call_stream_pending",
+            "content": [{"type": "text", "text": json.dumps({"pending": True, "callId": "call_stream_pending"})}],
+        }}}}, 2)
+        self.assertEqual(frame["type"], "tool/result")
+
+    def test_unrelated_tool_call_keeps_tool_call_frame(self) -> None:
+        frame = dshstream._frame({"type": "event", "event": {"type": "tool/call", "data": {
+            "callId": "call_normal", "name": "pwsh", "arguments": "{}"}}}, 1)
+        self.assertEqual(frame["type"], "tool/call")
+        self.assertEqual(frame["data"]["name"], "pwsh")
+
     def test_seq_is_connection_local_and_monotonic(self) -> None:
         frames = [
             dshstream._frame({"type": "assistant-stream", "frame": {"type": "start"}}, 1),

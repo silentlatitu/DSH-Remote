@@ -18,6 +18,10 @@ import uuid
 import dshapi
 
 
+_QUESTION_CACHE: dict[str, list[dict[str, Any]]] = {}
+_QUESTION_CACHE_LOCK = threading.Lock()
+
+
 def _frame(event: dict[str, Any], seq: int) -> dict[str, Any] | None:
     if event.get("type") == "assistant-stream" and isinstance(event.get("frame"), dict):
         stream = event["frame"]
@@ -56,9 +60,31 @@ def _frame(event: dict[str, Any], seq: int) -> dict[str, Any] | None:
     elif lowered in {"turn/end", "turnend", "done", "complete", "message/end", "finished"}:
         frame = {"type": "turn/end", "data": data}
     elif lowered in {"tool/call", "toolcall", "tool/start", "function/call"}:
-        frame = {"type": "tool/call", "data": data}
+        name = str(data.get("name") or data.get("tool") or "")
+        arguments = data.get("arguments") if data.get("arguments") is not None else data.get("args")
+        note = dshapi.questionnaire_text(arguments) if name in dshapi.QUESTIONNAIRE_TOOLS else ""
+        if note:
+            call_id = str(data.get("callId") or data.get("toolCallId") or data.get("id") or "")
+            if call_id:
+                with _QUESTION_CACHE_LOCK:
+                    if len(_QUESTION_CACHE) > 512:
+                        _QUESTION_CACHE.clear()
+                    _QUESTION_CACHE[call_id] = dshapi.questionnaire_questions(arguments)
+            frame = {"type": "delta", "text": "\n\n" + note + "\n\n", "questionnaire": "call"}
+        else:
+            frame = {"type": "tool/call", "data": data}
     elif lowered in {"tool/result", "toolresult", "tool/end", "function/result"}:
-        frame = {"type": "tool/result", "data": data}
+        message = data.get("message") if isinstance(data.get("message"), dict) else data
+        source = message.get("source") if isinstance(message.get("source"), dict) else {}
+        call_id = str(message.get("toolCallId") or message.get("callId") or source.get("callId") or "")
+        with _QUESTION_CACHE_LOCK:
+            known = call_id in _QUESTION_CACHE
+            questions = _QUESTION_CACHE.get(call_id)
+        outcome, note = dshapi.questionnaire_tool_result(data, questions) if known else ("", "")
+        if outcome == "answered" and note:
+            frame = {"type": "delta", "text": "\n\n" + note + "\n\n", "questionnaire": "result"}
+        else:
+            frame = {"type": "tool/result", "data": data}
     elif lowered in {"state", "session/state", "status"}:
         frame = {"type": "state", "state": data.get("state") if isinstance(data.get("state"), dict) else data}
     elif lowered in {"error", "failed", "failure"}:
