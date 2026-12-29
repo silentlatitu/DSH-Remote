@@ -99,9 +99,14 @@ def export_pdf(text: str) -> bytes:
         source = root / "conversation.html"
         target = root / "conversation.pdf"
         source.write_text(markdown_html(text), encoding="utf-8")
-        result = subprocess.run([str(edge), "--headless", "--disable-gpu", "--no-pdf-header-footer",
+        # Edge's renderer sandbox can hang when stdout/stderr are pipes (seen when
+        # the bridge itself is launched without a console).  The page is our
+        # own escaped HTML, so render it headless without the sandbox and let
+        # the output stream die with the process group.
+        result = subprocess.run([str(edge), "--headless", "--disable-gpu", "--no-sandbox", "--no-pdf-header-footer",
                                  f"--user-data-dir={root / 'profile'}", f"--print-to-pdf={target}", source.as_uri()],
-                                capture_output=True, timeout=60, creationflags=CREATE_NO_WINDOW)
+                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                timeout=60, creationflags=CREATE_NO_WINDOW)
         if result.returncode or not target.is_file() or not target.read_bytes().startswith(b"%PDF"):
             raise RuntimeError("pdf_export_failed")
         return target.read_bytes()

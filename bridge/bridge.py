@@ -312,7 +312,7 @@ class RpcCache:
     def merge_history(self, sid: str, message: dict[str, Any]) -> None:
         with self.lock:
             for key, (created, value) in list(self.values.items()):
-                if not key.startswith(f"history:v2:{sid}:") or not isinstance(value, dict):
+                if not key.startswith(f"history:v3:{sid}:") or not isinstance(value, dict):
                     continue
                 rows = list(value.get("messages", []))
                 if not any(row.get("requestId") == message.get("requestId") for row in rows):
@@ -462,7 +462,7 @@ def _sessions_cached(limit: int, archived: str) -> Any:
 
 
 def _history_cached(sid: str, limit: int, before: str = "") -> Any:
-    key = f"history:v2:{sid}:{limit}:{before or 'latest'}"
+    key = f"history:v3:{sid}:{limit}:{before or 'latest'}"
     def fetch() -> dict[str, Any]:
         rows, has_more = kimibackend.messages(sid, limit, before) if _is_kimi(sid) else dshapi.messages(sid, limit, before or None)
         if not before:
@@ -489,7 +489,7 @@ def _refresh_sessions_bg() -> None:
 
 
 def _refresh_history_bg(sid: str) -> None:
-    CACHE.invalidate(f"history:v2:{sid}:")
+    CACHE.invalidate(f"history:v3:{sid}:")
 
 
 def _init_rpc_cache() -> None:
@@ -1880,6 +1880,16 @@ class Handler(BaseHTTPRequestHandler):
             if _is_kimi(sid):
                 raise dshapi.DshError("preset_not_supported", "preset_not_supported")
             self.send_json({"ok": True, "selected": dshapi.select_preset(sid, str(data.get("preset", "")))})
+        elif route == "/api/dsh/questionnaire/answer":
+            sid = self.valid_sid(str(data.get("sid", "")))
+            if _is_kimi(sid):
+                raise ValueError("questionnaire_not_supported")
+            call_id = str(data.get("callId", "")).strip()
+            answers = data.get("answers")
+            if not call_id or not isinstance(answers, list) or not answers:
+                raise ValueError("callId and answers are required")
+            accepted = dshapi.answer_question(sid, call_id, answers)
+            self.send_json({"ok": True, "accepted": accepted})
         elif route == "/api/dsh/feedback":
             sid = self.valid_sid(str(data.get("sid", "")))
             if _is_kimi(sid):

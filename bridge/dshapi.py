@@ -417,6 +417,142 @@ def create(cwd: str = "", agent_preset: str = "") -> dict[str, Any]:
     return session
 
 
+QUESTIONNAIRE_TOOLS = frozenset({"ask_user_question", "questionnaire"})
+
+
+def _object(value: Any) -> dict[str, Any]:
+    """Parse a JSON object from a tool argument (string or already decoded)."""
+    if isinstance(value, dict):
+        return value
+    if isinstance(value, str) and value.strip():
+        try:
+            parsed = json.loads(value)
+        except (TypeError, ValueError):
+            return {}
+        if isinstance(parsed, dict):
+            return parsed
+    return {}
+
+
+def questionnaire_questions(value: Any) -> list[dict[str, Any]]:
+    """The ``questions`` list of an ask_user_question argument/payload."""
+    if isinstance(value, list):
+        questions = value
+    else:
+        questions = _object(value).get("questions")
+    if not isinstance(questions, list):
+        return []
+    return [item for item in questions if isinstance(item, dict)]
+
+
+def questionnaire_text(value: Any) -> str:
+    """Render ask_user_question arguments as plain text for a phone transcript."""
+    questions = questionnaire_questions(value)
+    if not questions:
+        return ""
+    lines = ["📋 问卷"]
+    for number, item in enumerate(questions, 1):
+        header = str(item.get("header") or "").strip()
+        prompt = str(item.get("question") or item.get("prompt") or "").strip()
+        detail = str(item.get("detail") or "").strip()
+        suffix = "（可多选）" if item.get("multiSelect") else ""
+        lines.extend(["", f"{number}. {header or '问题 ' + str(number)}{suffix}"])
+        if prompt:
+            lines.append(prompt)
+        if detail:
+            lines.append(detail)
+        options = item.get("options")
+        if isinstance(options, list):
+            for option in options:
+                if not isinstance(option, dict):
+                    continue
+                label = str(option.get("label") or "").strip()
+                if not label:
+                    continue
+                description = str(option.get("description") or "").strip()
+                lines.append("   ○ " + label + (" — " + description if description else ""))
+    return "\n".join(lines)
+
+
+def questionnaire_answer_text(questions: Any, answers: Any) -> str:
+    """Render an ask_user_question answer batch as readable text."""
+    if isinstance(answers, dict):
+        answers = answers.get("answers")
+    items = [item for item in answers if isinstance(item, dict)] if isinstance(answers, list) else []
+    if not items:
+        return ""
+    labels: dict[str, str] = {}
+    known = questions if isinstance(questions, list) else questionnaire_questions(questions)
+    for item in known:
+        if not isinstance(item, dict):
+            continue
+        key = str(item.get("id") or "")
+        if not key:
+            continue
+        label = str(item.get("header") or "").strip() or str(item.get("question") or "").strip() or key
+        labels[key] = label
+    lines = ["✅ 问卷已提交"]
+    for item in items:
+        key = str(item.get("id") or "")
+        selected = [str(choice).strip() for choice in item.get("selected") or [] if str(choice).strip()]
+        custom = str(item.get("custom") or "").strip()
+        value = "；".join(part for part in ["、".join(selected), custom] if part) or "（已跳过）"
+        lines.append(f"· {labels.get(key, key or '问题')}：{value}")
+    return "\n".join(lines)
+
+
+def _content_text(content: Any) -> str:
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        return "".join(
+            str(part.get("text", ""))
+            for part in content
+            if isinstance(part, dict) and part.get("type") in (None, "text", "input_text", "output_text")
+        )
+    return ""
+
+
+def questionnaire_tool_result(data: Any, questions: Any = None) -> tuple[str, str]:
+    """Classify a questionnaire tool/result event.
+
+    Returns ``(outcome, text)`` where outcome is ``answered``, ``pending``,
+    ``failed`` or ``""`` when the result is not a questionnaire result.
+    """
+    if not isinstance(data, dict):
+        return "", ""
+    message = data.get("message") if isinstance(data.get("message"), dict) else data
+    raw = _content_text(message.get("content"))
+    payload = _object(raw)
+    if payload.get("pending") is True:
+        return "pending", ""
+    answers = payload.get("answers")
+    if isinstance(answers, list):
+        rendered = questionnaire_answer_text(
+            questions if questions is not None else payload.get("questions") or [], answers,
+        )
+        if rendered:
+            return "answered", rendered
+    if message.get("isError") is True:
+        detail = str(raw or "").strip().splitlines()[0][:200] if str(raw or "").strip() else "工具返回错误"
+        return "failed", "⚠️ 问卷未提交：" + detail
+    return "", ""
+
+
+def answer_question(sid: str, call_id: str, answers: list[dict[str, Any]]) -> bool:
+    """Answer a timed (``continued``) ask_user_question via DSH's Remote RPC.
+
+    DSH only accepts this for questions whose foreground wait already ended;
+    a blocking question (the ordinary desktop card) returns ``False`` and can
+    only be answered through that UI's waterfall.  No answer is fabricated.
+    """
+    if not isinstance(answers, list):
+        raise ValueError("answers must be a list")
+    return bool(rpc("userQuestions/answer", {
+        "agentId": sid, "callId": call_id, "answer": {"answers": answers},
+    }))
+
+
 def _message(item: dict[str, Any], index: int) -> dict[str, Any]:
     event = item.get("event") if isinstance(item.get("event"), dict) else None
     if event is not None:
@@ -463,6 +599,15 @@ def _message(item: dict[str, Any], index: int) -> dict[str, Any]:
             reasoning = "\n".join(reasoning_parts)
     if event is not None and str(event.get("type", "")) == "user/message" and str(content or "").startswith(("Time sampled while preparing turn ", "<system-reminder>")):
         item["role"] = ""
+    questionnaire_notes: list[str] = []
+    for tool in tools:
+        if isinstance(tool, dict) and str(tool.get("name") or tool.get("tool") or "") in QUESTIONNAIRE_TOOLS:
+            arguments = tool.get("arguments") if tool.get("arguments") is not None else tool.get("args")
+            note = questionnaire_text(arguments)
+            if note:
+                questionnaire_notes.append(note)
+    if questionnaire_notes:
+        content = "\n\n".join(part for part in [str(content or "").strip(), *questionnaire_notes] if part)
     image_ids: list[str] = []
     for part in images:
         value = _attachment_id(part)
@@ -500,6 +645,7 @@ def messages(sid: str, limit: int = 60, before: str | int | None = None) -> tupl
     rows = _rows(value, "messages", "events", "items", "records")
     normalized = [_message(item, index + 1) for index, item in enumerate(rows)]
     normalized = [item for item in normalized if item["role"] in {"user", "assistant", "system", "tool"}]
+    normalized.extend(_questionnaire_replies(rows, normalized))
     def sort_key(item: dict[str, Any]) -> tuple[float, float]:
         try:
             sequence = float(item["seq"])
@@ -513,6 +659,68 @@ def messages(sid: str, limit: int = 60, before: str | int | None = None) -> tupl
     normalized.sort(key=sort_key)
     has_more = bool(isinstance(value, dict) and _value(value, "hasMore", "has_more", default=len(rows) >= limit))
     return normalized[-limit:], has_more
+
+
+def _questionnaire_replies(rows: list[dict[str, Any]],
+                           normalized: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Surface questionnaire answers that the generic transcriber drops.
+
+    A blocking ``ask_user_question`` answer is only a ``tool/result`` event
+    (which has no message role); a late/timed answer is a
+    ``user-question-reply`` user message (hidden as an internal source).  The
+    first is folded into the assistant message that asked the questions, the
+    second becomes a visible user message.
+    """
+    questions: dict[str, list[dict[str, Any]]] = {}
+    owners: dict[str, dict[str, Any]] = {}
+    for item in normalized:
+        for tool in item.get("tools") or []:
+            if not isinstance(tool, dict) or str(tool.get("name") or tool.get("tool") or "") not in QUESTIONNAIRE_TOOLS:
+                continue
+            call_id = str(tool.get("id") or tool.get("callId") or tool.get("toolCallId") or "")
+            if not call_id:
+                continue
+            arguments = tool.get("arguments") if tool.get("arguments") is not None else tool.get("args")
+            questions[call_id] = questionnaire_questions(arguments)
+            owners[call_id] = item
+    replies: list[dict[str, Any]] = []
+    for row in rows:
+        event = row.get("event") if isinstance(row.get("event"), dict) else row
+        kind = str(event.get("type") or "")
+        data = event.get("data") if isinstance(event.get("data"), dict) else {}
+        if kind == "tool/result":
+            message = data.get("message") if isinstance(data.get("message"), dict) else data
+            source = message.get("source") if isinstance(message.get("source"), dict) else {}
+            call_id = str(message.get("toolCallId") or message.get("callId") or source.get("callId") or "")
+            if call_id and call_id in owners:
+                outcome, note = questionnaire_tool_result(data, questions.get(call_id))
+                if outcome == "answered" and note:
+                    owner = owners[call_id]
+                    existing = str(owner.get("text") or "").strip()
+                    owner["text"] = "\n\n".join(part for part in (existing, note) if part)
+        elif kind == "user/message":
+            source = data.get("source") if isinstance(data.get("source"), dict) else {}
+            if str(source.get("kind") or "") != "user-question-reply":
+                continue
+            payload = _object(_content_text(data.get("content")))
+            if payload.get("kind") != "answer_to_pending_question":
+                continue
+            note = questionnaire_answer_text(payload.get("questions") or [], payload.get("answers") or [])
+            if not note:
+                continue
+            replies.append({
+                "role": "user",
+                "seq": event.get("seq", 0),
+                "messageId": str(data.get("id") or ""),
+                "requestId": "",
+                "text": note,
+                "reasoning": "",
+                "images": [],
+                "files": [],
+                "tools": [],
+                "createdAt": event.get("time", 0),
+            })
+    return replies
 
 
 def prompt(sid: str, text: str, request_id: str = "", mode: str = "", images: list[Any] | None = None,
