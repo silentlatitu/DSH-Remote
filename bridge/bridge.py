@@ -43,6 +43,7 @@ import content
 import dshapi
 import dshstream
 import kimibackend
+import localmaxbackend
 import mdns
 import netinfo
 import notifications
@@ -117,11 +118,11 @@ BACKEND_FILE = CENTRAL_TOKEN_DIR / "backend.json"
 
 def _load_backend() -> str:
     configured = os.environ.get("DSH_BACKEND", "")
-    if configured in {"dsh", "kimi"}:
+    if configured in {"dsh", "kimi", "localmax"}:
         return configured
     try:
         value = json.loads(BACKEND_FILE.read_text(encoding="utf-8")).get("backend", "dsh")
-        return value if value in {"dsh", "kimi"} else "dsh"
+        return value if value in {"dsh", "kimi", "localmax"} else "dsh"
     except (OSError, ValueError):
         return "dsh"
 
@@ -138,8 +139,8 @@ def _register_backend(sid: str, backend: str) -> None:
 
 def _set_backend(value: str) -> None:
     global ACTIVE_BACKEND
-    if value not in {"dsh", "kimi"}:
-        raise ValueError("Backend must be dsh or kimi")
+    if value not in {"dsh", "kimi", "localmax"}:
+        raise ValueError("Backend must be dsh, kimi or localmax")
     ACTIVE_BACKEND = value
     _atomic_json(BACKEND_FILE, {"backend": value})
     CACHE.invalidate("context:")
@@ -149,15 +150,21 @@ def _backend(sid: str = "") -> str:
     if sid:
         with _BACKEND_REGISTRY_LOCK:
             registered = _BACKEND_REGISTRY.get(sid)
-        if registered in {"dsh", "kimi"}:
+        if registered in {"dsh", "kimi", "localmax"}:
             return registered
         if sid.startswith("session_"):
             return "kimi"
+        if sid.startswith("localmax_"):
+            return "localmax"
     return "dsh"
 
 
 def _is_kimi(sid: str) -> bool:
     return _backend(sid) == "kimi"
+
+
+def _is_localmax(sid: str) -> bool:
+    return _backend(sid) == "localmax"
 
 
 def _find_dsh_exe() -> Path | None:
@@ -447,6 +454,12 @@ def _sessions_cached(limit: int, archived: str) -> Any:
                 rows.append(row)
         except dshapi.DshError as exc:
             errors["kimi"] = str(exc)
+        try:
+            for row in localmaxbackend.sessions(limit, archived):
+                _register_backend(row["id"], "localmax")
+                rows.append(row)
+        except dshapi.DshError as exc:
+            errors["localmax"] = str(exc)
         if not rows and errors:
             raise dshapi.DshError("; ".join(errors.values()))
         if archived == "exclude":
@@ -464,7 +477,12 @@ def _sessions_cached(limit: int, archived: str) -> Any:
 def _history_cached(sid: str, limit: int, before: str = "") -> Any:
     key = f"history:v3:{sid}:{limit}:{before or 'latest'}"
     def fetch() -> dict[str, Any]:
-        rows, has_more = kimibackend.messages(sid, limit, before) if _is_kimi(sid) else dshapi.messages(sid, limit, before or None)
+        if _is_kimi(sid):
+            rows, has_more = kimibackend.messages(sid, limit, before)
+        elif _is_localmax(sid):
+            rows, has_more = localmaxbackend.messages(sid, limit, before)
+        else:
+            rows, has_more = dshapi.messages(sid, limit, before or None)
         if not before:
             with _PENDING_LOCK:
                 delivered = {str(row.get("requestId") or row.get("messageId") or "") for row in rows}
@@ -1495,6 +1513,7 @@ class Handler(BaseHTTPRequestHandler):
             self.send_json({"ok": True, "backend": ACTIVE_BACKEND, "backends": [
                 {"id": "dsh", "name": "DSH / DSH NEXT"},
                 {"id": "kimi", "name": "Kimi Code", "available": kimibackend.shutil_which("kimi") is not None},
+                {"id": "localmax", "name": "LocalMax / 本地 AI", "available": localmaxbackend.available()},
             ]})
         elif route == "/api/ping":
             self.send_json({"ok": True, "time": time.time(), "host": socket.gethostname(), "clientPlatform": client_platform(self)})
@@ -1546,16 +1565,18 @@ class Handler(BaseHTTPRequestHandler):
             self.send_json(result or {"ok": False, "error": "dsh_busy"}, 200 if result else 502)
         elif route == "/api/dsh/state":
             sid = self.valid_sid(self.q1("sid"))
-            result = _misc_cached("state", sid, 2, lambda: {"ok": True, "state": kimibackend.state(sid) if _is_kimi(sid) else dshapi.state(sid)})
+            result = _misc_cached("state", sid, 2, lambda: {"ok": True, "state": kimibackend.state(sid) if _is_kimi(sid)
+                                                             else localmaxbackend.state(sid) if _is_localmax(sid) else dshapi.state(sid)})
             self.send_json(result or {"ok": False, "error": "dsh_busy"}, 200 if result else 502)
         elif route == "/api/dsh/stats":
             sid = self.valid_sid(self.q1("sid"))
-            result = _misc_cached("stats", sid, 5, lambda: {"ok": True, "stats": kimibackend.stats(sid) if _is_kimi(sid) else dshapi.session_stats(sid)})
+            result = _misc_cached("stats", sid, 5, lambda: {"ok": True, "stats": kimibackend.stats(sid) if _is_kimi(sid)
+                                                             else localmaxbackend.stats(sid) if _is_localmax(sid) else dshapi.session_stats(sid)})
             self.send_json(result or {"ok": False, "error": "dsh_busy"}, 200 if result else 502)
         elif route == "/api/dsh/generated":
             sid = self.valid_sid(self.q1("sid"))
             refresh = self.q1("refresh")
-            if _is_kimi(sid):
+            if _is_kimi(sid) or _is_localmax(sid):
                 raise dshapi.DshError("generated_not_supported", "generated_not_supported")
             if refresh:
                 CACHE.invalidate(f"generated:{sid}")
@@ -1564,33 +1585,49 @@ class Handler(BaseHTTPRequestHandler):
         elif route == "/api/dsh/trajectory":
             sid = self.valid_sid(self.q1("sid"))
             limit = max(1, min(int(self.q1("limit", "160")), 500))
-            turns = kimibackend.messages(sid, limit)[0] if _is_kimi(sid) else dshapi.trajectory(sid, limit)
+            turns = (kimibackend.messages(sid, limit)[0] if _is_kimi(sid)
+                     else localmaxbackend.messages(sid, limit)[0] if _is_localmax(sid) else dshapi.trajectory(sid, limit))
             with _PENDING_LOCK:
                 pending = list(_PENDING.get(sid, []))
-            state = kimibackend.state(sid) if _is_kimi(sid) else dshapi.state(sid)
+            state = (kimibackend.state(sid) if _is_kimi(sid)
+                     else localmaxbackend.state(sid) if _is_localmax(sid) else dshapi.state(sid))
             self.send_json({"ok": True, "turns": turns, "pending": pending, **state})
         elif route == "/api/dsh/search":
             query = self.q1("q")
             if len(query) > 512:
                 raise ValueError("Search query is too long")
-            items = dshapi.search_sessions(query, int(self.q1("scan", "0")))
+            dsh_error = None
+            try:
+                items = dshapi.search_sessions(query, int(self.q1("scan", "0")))
+            except dshapi.DshError as exc:
+                # A disabled/unavailable DSH index must not hide LocalMax or Kimi hits.
+                items = []
+                dsh_error = exc
             try:
                 items.extend(kimibackend.search(query))
             except dshapi.DshError:
                 pass
+            try:
+                items.extend(localmaxbackend.search(query))
+            except dshapi.DshError:
+                pass
+            if dsh_error is not None and not items:
+                raise dsh_error
             self.send_json({"ok": True, "items": items})
         elif route == "/api/dsh/export":
             sid = self.valid_sid(self.q1("sid"))
             export_format = self.q1("format", "text")
             if export_format in {"markdown", "pdf"}:
-                rows = kimibackend.messages(sid, 200)[0] if _is_kimi(sid) else dshapi.messages(sid, 200)[0]
+                rows = (kimibackend.messages(sid, 200)[0] if _is_kimi(sid)
+                        else localmaxbackend.messages(sid, 200)[0] if _is_localmax(sid) else dshapi.messages(sid, 200)[0])
                 text = content.conversation_markdown(sid, rows)
                 if export_format == "pdf":
                     self.send_bytes(content.export_pdf(text), "application/pdf", filename=f"dsh-{sid}.pdf")
                 else:
                     self.send_bytes(text.encode("utf-8"), "text/markdown; charset=utf-8", filename=f"dsh-{sid}.md")
             else:
-                text = kimibackend.export_conversation(sid) if _is_kimi(sid) else dshapi.export_conversation(sid)
+                text = (kimibackend.export_conversation(sid) if _is_kimi(sid)
+                        else localmaxbackend.export_conversation(sid) if _is_localmax(sid) else dshapi.export_conversation(sid))
                 self.send_bytes(text.encode("utf-8"), "text/plain; charset=utf-8", filename=f"dsh-{sid}.txt")
         elif route == "/api/dsh/attachment":
             path = dshapi.attachment_path(self.q1("id"))
@@ -1614,7 +1651,8 @@ class Handler(BaseHTTPRequestHandler):
         elif route == "/api/files/list":
             sid = self.valid_sid(self.q1("sid"))
             path = self.q1("path")
-            value = kimibackend.ws_list(sid, path) if _is_kimi(sid) else dshapi.ws_list(sid, path)
+            value = (kimibackend.ws_list(sid, path) if _is_kimi(sid)
+                     else localmaxbackend.ws_list(sid, path) if _is_localmax(sid) else dshapi.ws_list(sid, path))
             if isinstance(value, dict):
                 self.send_json({"ok": True, "sid": sid, "path": path, **value})
             else:
@@ -1622,7 +1660,8 @@ class Handler(BaseHTTPRequestHandler):
         elif route == "/api/files/read":
             sid = self.valid_sid(self.q1("sid"))
             path = self.q1("path")
-            value = kimibackend.ws_read(sid, path) if _is_kimi(sid) else dshapi.ws_read(sid, path)
+            value = (kimibackend.ws_read(sid, path) if _is_kimi(sid)
+                     else localmaxbackend.ws_read(sid, path) if _is_localmax(sid) else dshapi.ws_read(sid, path))
             if isinstance(value, dict):
                 text = str(value.get("text", ""))[:200000]
                 self.send_json({"ok": True, "path": path, **value, "text": text, "lines": text.count("\n") + bool(text),
@@ -1712,9 +1751,17 @@ class Handler(BaseHTTPRequestHandler):
         except dshapi.DshError as exc:
             kimi_catalog = {}
             errors.append(str(exc))
+        try:
+            localmax_catalog = localmaxbackend.model_catalog()
+        except dshapi.DshError as exc:
+            localmax_catalog = {}
+            errors.append(str(exc))
+        localmax_groups = localmax_catalog.get("groups", []) if isinstance(localmax_catalog, dict) else []
         groups = []
         groups.extend(kimi_catalog.get("groups", []) if isinstance(kimi_catalog, dict) else [])
         groups.extend(dsh_catalog.get("groups", []) if isinstance(dsh_catalog, dict) else [])
+        # LocalMax goes last: the Kimi branch below relies on groups[0] being Kimi's.
+        groups.extend(localmax_groups)
         catalog = dict(dsh_catalog) if isinstance(dsh_catalog, dict) else {}
         catalog["groups"] = groups
         backend = _backend(sid) if sid else ACTIVE_BACKEND
@@ -1728,6 +1775,24 @@ class Handler(BaseHTTPRequestHandler):
             elif groups and groups[0].get("models"):
                 first = groups[0]["models"][0]
                 current = {"provider": "kimi-code", "model": first["id"], "reasoningEffort": first.get("reasoning", {}).get("defaultEffort", "high")}
+        elif backend == "localmax":
+            permission = {"options": [{"id": "auto", "name": "本地直答"}], "defaultPreset": "auto"}
+            permission_current = "auto"
+            if sid:
+                summary = localmaxbackend.stats(sid)
+                current = {"provider": "localmax", "model": summary.get("model", ""),
+                           "reasoningEffort": summary.get("reasoningEffort", "high")}
+                try:
+                    for row in localmaxbackend.sessions(500, "all"):
+                        if row.get("id") == sid:
+                            permission_current = row.get("permission") or "auto"
+                            break
+                except dshapi.DshError:
+                    pass
+            elif localmax_groups and localmax_groups[0].get("models"):
+                first = localmax_groups[0]["models"][0]
+                current = {"provider": "localmax", "model": first["id"],
+                           "reasoningEffort": first.get("reasoning", {}).get("defaultEffort", "high")}
         else:
             permission = dshapi.permission_catalog()
             permission_current = permission.get("defaultPreset", "") if isinstance(permission, dict) else ""
@@ -1814,7 +1879,12 @@ class Handler(BaseHTTPRequestHandler):
         elif route == "/api/dsh/send":
             self._send(data)
         elif route == "/api/dsh/new":
-            session = kimibackend.create(str(data.get("cwd", "")), str(data.get("agentPreset", ""))) if ACTIVE_BACKEND == "kimi" else dshapi.create(str(data.get("cwd", "")), str(data.get("agentPreset", "")))
+            if ACTIVE_BACKEND == "kimi":
+                session = kimibackend.create(str(data.get("cwd", "")), str(data.get("agentPreset", "")))
+            elif ACTIVE_BACKEND == "localmax":
+                session = localmaxbackend.create(str(data.get("cwd", "")), str(data.get("agentPreset", "")))
+            else:
+                session = dshapi.create(str(data.get("cwd", "")), str(data.get("agentPreset", "")))
             _register_backend(str(session["id"]), ACTIVE_BACKEND)
             _refresh_sessions_bg()
             self.send_json({"ok": True, "sid": session["id"], "agentPreset": data.get("agentPreset", ""), "session": session})
@@ -1823,43 +1893,64 @@ class Handler(BaseHTTPRequestHandler):
             title = str(data.get("title", "")).strip()
             if not title or len(title) > 500:
                 raise ValueError("Invalid title")
-            selected = kimibackend.rename(sid, title) if _is_kimi(sid) else dshapi.rename(sid, title)
+            selected = (kimibackend.rename(sid, title) if _is_kimi(sid)
+                        else localmaxbackend.rename(sid, title) if _is_localmax(sid) else dshapi.rename(sid, title))
             _refresh_sessions_bg()
             self.send_json({"ok": True})
         elif route == "/api/dsh/pin":
             sid = self.valid_sid(str(data.get("sid", "")))
             if _is_kimi(sid):
                 raise dshapi.DshError("pin_not_supported", "pin_not_supported")
-            dshapi.pin(sid, bool(data.get("on")))
+            if _is_localmax(sid):
+                localmaxbackend.pin(sid, bool(data.get("on")))
+            else:
+                dshapi.pin(sid, bool(data.get("on")))
             _refresh_sessions_bg()
             self.send_json({"ok": True})
         elif route == "/api/dsh/archive":
             sid = self.valid_sid(str(data.get("sid", "")))
-            kimibackend.archive(sid, bool(data.get("on"))) if _is_kimi(sid) else dshapi.archive(sid, bool(data.get("on")))
+            if _is_kimi(sid):
+                kimibackend.archive(sid, bool(data.get("on")))
+            elif _is_localmax(sid):
+                localmaxbackend.archive(sid, bool(data.get("on")))
+            else:
+                dshapi.archive(sid, bool(data.get("on")))
             _refresh_sessions_bg()
             self.send_json({"ok": True})
         elif route == "/api/dsh/retry":
             sid = self.valid_sid(str(data.get("sid", "")))
-            text = kimibackend.last_user_text(sid) if _is_kimi(sid) else dshapi.last_user_text(sid)
+            text = (kimibackend.last_user_text(sid) if _is_kimi(sid)
+                    else localmaxbackend.last_user_text(sid) if _is_localmax(sid) else dshapi.last_user_text(sid))
             if _is_kimi(sid):
                 kimibackend.prompt(sid, text, uuid.uuid4().hex, "queue")
+            elif _is_localmax(sid):
+                localmaxbackend.prompt(sid, text, uuid.uuid4().hex, "queue")
             else:
                 dshapi.prompt(sid, text, uuid.uuid4().hex)
             _refresh_history_bg(sid)
             self.send_json({"ok": True, "sid": sid})
         elif route == "/api/dsh/cancel":
             sid = self.valid_sid(str(data.get("sid", "")))
-            kimibackend.cancel(sid) if _is_kimi(sid) else dshapi.cancel(sid)
+            if _is_kimi(sid):
+                kimibackend.cancel(sid)
+            elif _is_localmax(sid):
+                localmaxbackend.cancel(sid)
+            else:
+                dshapi.cancel(sid)
             self.send_json({"ok": True})
         elif route == "/api/dsh/model":
             sid = self.valid_sid(str(data.get("sid", "")))
             provider = str(data.get("provider", ""))
             model = str(data.get("model", ""))
             effort = str(data.get("reasoningEffort", ""))
-            if provider == "kimi-code" or model.startswith("kimi-code/"):
+            if provider == "localmax" or model.startswith("localmax/"):
+                _set_backend("localmax")
+                selected = (localmaxbackend.select_model(sid, model, effort) if _is_localmax(sid)
+                            else {"backend": "localmax", "provider": "localmax", "model": model, "appliesTo": "new_sessions"})
+            elif provider == "kimi-code" or model.startswith("kimi-code/"):
                 _set_backend("kimi")
                 selected = kimibackend.select_model(sid, model, effort) if _is_kimi(sid) else {"backend": "kimi", "model": model, "appliesTo": "new_sessions"}
-            elif _is_kimi(sid):
+            elif _is_kimi(sid) or _is_localmax(sid):
                 _set_backend("dsh")
                 selected = {"backend": "dsh", "provider": provider, "model": model, "appliesTo": "new_sessions"}
             else:
@@ -1872,17 +1963,19 @@ class Handler(BaseHTTPRequestHandler):
             preset = str(data.get("preset", ""))
             if not re.fullmatch(r"[0-9a-zA-Z_-]{1,100}", preset):
                 raise ValueError("Invalid permission preset")
-            selected = kimibackend.select_permission(sid, preset) if _is_kimi(sid) else dshapi.select_permission(sid, preset)
+            selected = (kimibackend.select_permission(sid, preset) if _is_kimi(sid)
+                        else localmaxbackend.select_permission(sid, preset) if _is_localmax(sid)
+                        else dshapi.select_permission(sid, preset))
             CACHE.invalidate("context:")
             self.send_json({"ok": True, "selected": selected})
         elif route == "/api/dsh/preset":
             sid = self.valid_sid(str(data.get("sid", "")))
-            if _is_kimi(sid):
+            if _is_kimi(sid) or _is_localmax(sid):
                 raise dshapi.DshError("preset_not_supported", "preset_not_supported")
             self.send_json({"ok": True, "selected": dshapi.select_preset(sid, str(data.get("preset", "")))})
         elif route == "/api/dsh/questionnaire/answer":
             sid = self.valid_sid(str(data.get("sid", "")))
-            if _is_kimi(sid):
+            if _is_kimi(sid) or _is_localmax(sid):
                 raise ValueError("questionnaire_not_supported")
             call_id = str(data.get("callId", "")).strip()
             answers = data.get("answers")
@@ -1892,7 +1985,7 @@ class Handler(BaseHTTPRequestHandler):
             self.send_json({"ok": True, "accepted": accepted})
         elif route == "/api/dsh/feedback":
             sid = self.valid_sid(str(data.get("sid", "")))
-            if _is_kimi(sid):
+            if _is_kimi(sid) or _is_localmax(sid):
                 raise dshapi.DshError("feedback_not_supported", "feedback_not_supported")
             rating = str(data.get("rating", ""))
             if rating not in {"positive", "negative"}:
@@ -2009,20 +2102,31 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_json(cached)
                 return
         else:
-            session = kimibackend.create(str(data.get("cwd", "")), str(data.get("agentPreset", ""))) if ACTIVE_BACKEND == "kimi" else dshapi.create(str(data.get("cwd", "")), str(data.get("agentPreset", "")))
+            if ACTIVE_BACKEND == "kimi":
+                session = kimibackend.create(str(data.get("cwd", "")), str(data.get("agentPreset", "")))
+            elif ACTIVE_BACKEND == "localmax":
+                session = localmaxbackend.create(str(data.get("cwd", "")), str(data.get("agentPreset", "")))
+            else:
+                session = dshapi.create(str(data.get("cwd", "")), str(data.get("agentPreset", "")))
             sid = str(session["id"])
             _register_backend(sid, ACTIVE_BACKEND)
+        if _is_localmax(sid) and (data.get("images") or data.get("files")):
+            raise dshapi.DshError("LocalMax 后端暂不支持图片或文件附件", "attachment_not_supported")
         provider = str(data.get("provider", ""))
         model = str(data.get("model", ""))
         effort = str(data.get("reasoningEffort", ""))
         if provider or model:
             if _is_kimi(sid):
                 kimibackend.select_model(sid, model, effort)
+            elif _is_localmax(sid):
+                localmaxbackend.select_model(sid, model, effort)
             else:
                 dshapi.select_model(sid, provider, model, effort)
         mode = str(data.get("mode", "auto"))
         if mode == "auto":
-            running = kimibackend.state(sid).get("running") if _is_kimi(sid) else dshapi.state(sid).get("running")
+            running = (kimibackend.state(sid).get("running") if _is_kimi(sid)
+                       else localmaxbackend.state(sid).get("running") if _is_localmax(sid)
+                       else dshapi.state(sid).get("running"))
             mode = "steer" if running else "queue"
         if mode not in {"queue", "steer"}:
             raise ValueError("Invalid send mode")
@@ -2043,7 +2147,12 @@ class Handler(BaseHTTPRequestHandler):
                     receipts.append(dshapi.upload_file(sid, str(item.get("name", "upload.bin"))[:255], raw))
             else:
                 receipts.append(item)
-        accepted = kimibackend.prompt(sid, text, request_id or uuid.uuid4().hex, mode, data.get("images") or [], receipts) if _is_kimi(sid) else dshapi.prompt(sid, text, request_id, mode, data.get("images") or [], receipts, provider, model, effort)
+        if _is_kimi(sid):
+            accepted = kimibackend.prompt(sid, text, request_id or uuid.uuid4().hex, mode, data.get("images") or [], receipts)
+        elif _is_localmax(sid):
+            accepted = localmaxbackend.prompt(sid, text, request_id, mode, data.get("images") or [], receipts)
+        else:
+            accepted = dshapi.prompt(sid, text, request_id, mode, data.get("images") or [], receipts, provider, model, effort)
         result = {"ok": True, "sid": sid, "title": text[:80], "cwd": str(data.get("cwd", "")),
                   "accepted": accepted if accepted is not None else True, "mode": mode}
         accepted_ok = accepted is not False and (not isinstance(accepted, dict) or accepted.get("accepted", True) is not False)
@@ -2092,7 +2201,9 @@ class Handler(BaseHTTPRequestHandler):
             def reader() -> None:
                 source = None
                 try:
-                    source = kimibackend.follow(sid) if _is_kimi(sid) else dshstream.follow(sid, stop)
+                    source = (kimibackend.follow(sid) if _is_kimi(sid)
+                              else localmaxbackend.follow(sid, stop) if _is_localmax(sid)
+                              else dshstream.follow(sid, stop))
                     for frame in source:
                         if stop.is_set():
                             break
@@ -2367,6 +2478,7 @@ def main() -> None:
         SHELL.close()
         TERMINAL.close_all()
         kimibackend.KIMI.stop()
+        localmaxbackend.ENGINE.stop()
         server.server_close()
 
 
