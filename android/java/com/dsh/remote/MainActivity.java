@@ -42,6 +42,7 @@ import android.provider.MediaStore;
 import android.provider.Settings;
 import android.text.InputType;
 import android.text.TextUtils;
+import android.text.method.LinkMovementMethod;
 import android.util.Base64;
 import android.view.Gravity;
 import android.view.View;
@@ -629,7 +630,12 @@ public final class MainActivity extends Activity {
         while (memeMatcher.find()) { memeDescs.add(memeMatcher.group(1).trim()); withoutMemes.append(text, lastEnd, memeMatcher.start()); lastEnd = memeMatcher.end(); }
         if (!memeDescs.isEmpty()) withoutMemes.append(text, lastEnd, text.length());
         String displayText = !memeDescs.isEmpty() && showMemes ? withoutMemes.toString().trim() : text;
-        if (!displayText.isEmpty()) { TextView body = tv(displayText, 16, INK); body.setTextIsSelectable(true); box.addView(body); }
+        if (!displayText.isEmpty()) {
+            CharSequence rendered = Markdown.render(displayText, INK, (INK & 0x00ffffff) | 0x22000000, BLUE);
+            TextView body = tv("", 16, INK); body.setText(rendered); body.setTextIsSelectable(true);
+            if (Markdown.hasLinks(rendered)) body.setMovementMethod(LinkMovementMethod.getInstance());
+            box.addView(body);
+        }
         String reasoning = message.optString("reasoning"); if (!reasoning.isEmpty() && !"hide".equals(thinkMode)) {
             if ("duration".equals(thinkMode)) box.addView(tv("已思考 " + Math.max(1, reasoning.length() / 20) + " 秒", 12, MUTED));
             else { TextView think = tv(reasoning, 13, MUTED); think.setBackground(round(PAGE, 10)); box.addView(think); }
