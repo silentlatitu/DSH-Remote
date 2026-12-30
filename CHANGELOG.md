@@ -4,6 +4,8 @@ All notable changes follow Keep a Changelog and Semantic Versioning.
 
 ## [Unreleased]
 
+## [1.2.4] - 2026-12-30
+
 ### Security
 - File APIs (`files/raw`, `files/stat`, `fs/dirs`, transfer downloads) enforce a server-side `DSH_FILE_ROOTS` allowlist that is **default-deny**: when the variable is unset every raw-file route returns 403. `root` is optional and only narrows a requested path. Credential locations (`.ssh`, `.dsh`, `.aws`, `.kube`, `.netrc`, `.git-credentials`, `.npmrc`, `AppData`, ...) are always refused, even inside an allowed root.
 - `/m` static responses send `Content-Security-Policy` (same-origin scripts/styles/connections, `frame-ancestors 'none'`, `base-uri 'none'`, `form-action 'self'`), `X-Frame-Options: DENY`, `Referrer-Policy: no-referrer` and `Cache-Control: no-store`, emitted once by `Handler.send_web()`.
@@ -26,13 +28,14 @@ All notable changes follow Keep a Changelog and Semantic Versioning.
 - DSH NEXT questionnaires (`ask_user_question`) now reach the phone. The bridge renders the questions/options as readable text in the assistant message and folds the submitted `tool/result` answers (or the internal `user-question-reply` user message for timed questions) back into history; SSE emits the same text as delta frames. The phone can read the questionnaire and the chosen answers. `POST /api/dsh/questionnaire/answer` forwards to DSH's `userQuestions/answer` for timed questions that are still `continued`; blocking questions can only be answered in the DSH desktop UI.
 
 ### Added
+- Android: chat message bodies now render Markdown (headings, bold/italic/strikethrough, inline and fenced code, lists, quotes, links and horizontal rules). The renderer is dependency-free, emits only Android spans (no HTML), uses a hand-written scanner with a bounded budget instead of regular expressions, and only links http/https/mailto URLs.
 - LocalMax backend: `DSH_BACKEND=localmax` or `POST /api/backend {"backend":"localmax"}` routes chat, model catalog, permissions, sessions, search/export and workspace browsing to the LocalMaxxer local engine (`lmx-engine` over its length-prefixed stdin/stdout JSON protocol). Create/prompt/stream/cancel/retry/rename/pin/archive and model selection work per session; generated files, presets, feedback, questionnaires and image/file attachments return `*_not_supported`, matching Kimi's guard rails. DSH and Kimi behaviour is unchanged.
 - LAN-only UDP discovery (v2): the phone broadcasts an ephemeral DH public value on port 8771; the bridge answers only same-subnet private sources and seals the announce (host name, private endpoints, physical NIC MAC, one-time pairing token) with the DH shared key. Virtual adapter and public IPs are never advertised. Android gains a "UDP 广播发现局域网设备" action; tunnel responses strip the MAC.
 - Login methods: username/password (PBKDF2-HMAC-SHA256 hash only) and single-use 6-digit verification codes delivered by SMTP email or an SMS webhook; `POST /api/auth/login` issues a revocable device token, `POST /api/auth/logout` destroys it, device tokens are stored only as SHA-256 hashes and login failures are rate limited.
 - One-time pairing tokens: QR pairing payloads now carry a single-use, short-lived token instead of the master token. Clients exchange it via `POST /api/pair/exchange` for a revocable device token (admin-capable, listed in `/api/devices`).
 
 ### Changed
-- Android versionCode 118.
+- Release 1.2.4: Android versionCode 119, HarmonyOS versionCode 300114.
 - Audit log rotates to `audit.1.jsonl` instead of being silently truncated.
 - Request latency metrics reset per request rather than per keep-alive connection.
 - Client disconnects no longer dump tracebacks into `bridge.err.log`.
