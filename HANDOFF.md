@@ -1,6 +1,6 @@
 # DSH Remote handoff
 
-Version: 1.3.0 (Android versionCode 125, HarmonyOS 300115).
+Version: 1.3.1 (Android versionCode 126, HarmonyOS 300116).
 
 ## Layout
 - `bridge/`: Python HTTP service, DSH RPC implementation, and Kimi Web backend (`kimibackend.py`).
@@ -27,6 +27,9 @@ Screen frames for UDP come from a persistent native child, `dsh-remote-native.ex
 
 ## Fun apps and preset names
 设置 → 娱乐 no longer hard-codes six apps: its list is user-defined in SharedPreferences `funApps = [{"name":"...","package":"..."}]` (empty by default). Add via a dialog with name + package, or pick from installed launcher activities (auto-fills both); long-press an entry (or its 编辑 button) to launch/edit/delete. The 插件管理 entry is unchanged. `GET /api/dsh/presets` now enriches each preset with the Chinese `name`/`description` copied from DSH NEXT (`dshapi.AGENT_PRESET_INFO`: standard 标准模式, chat 聊天模式, ptc PTC 模式, minimal 极简模式, cordis 创造模式); unknown ids fall back to `name = id`. The Android preset picker shows the name (default marker) plus the description as a second line.
+
+## Agent preset (mode) switching
+The Android chat top bar has a 模式 chip beside the model and permission chips. `GET /api/dsh/context` now returns `agentPreset` (`current`, `selectable`, `supported`, `catalog`) from the `agentPreset` / `agentPresetSelectable` session projections. While DSH reports the session selectable the chip calls `POST /api/dsh/preset`; once a turn has started under the recorded preset DSH locks the mode, so the chip explains that and offers to create a new session with the chosen preset. `POST /api/dsh/preset` calls `agentPresets/select` with `{"agentId": sid, "agentPreset": preset}` (agent-scoped wire argument; the earlier `agent` spelling always failed the descriptor and was fixed in 1.3.1). Real refusals such as an already-started session are surfaced as-is.
 
 ## Release sequence
 Run tests, increment all version fields, build and verify the APK, update SHA-256 records, create the public ZIP, then verify local and uploaded digests. Publish a new patch release for rollback instead of mutating tags or deleting old releases. `harmony-release.yml` builds and uploads the unsigned HAP on a self-hosted runner labeled `dsh-harmony`; `harmony/build.ps1` automatically discovers the DevEco SDK and performs a clean build.

@@ -1882,6 +1882,8 @@ class Handler(BaseHTTPRequestHandler):
         catalog["groups"] = groups
         backend = _backend(sid) if sid else ACTIVE_BACKEND
         current: dict[str, Any] = {}
+        preset_info: dict[str, Any] = {"current": "", "selectable": False,
+                                       "supported": False, "catalog": []}
         if backend == "kimi":
             permission = {"options": [{"id": "manual", "name": "手动确认"}, {"id": "yolo", "name": "常规自动"}, {"id": "auto", "name": "全部自动"}], "defaultPreset": "yolo"}
             permission_current = "yolo"
@@ -1912,10 +1914,13 @@ class Handler(BaseHTTPRequestHandler):
         else:
             permission = dshapi.permission_catalog()
             permission_current = permission.get("defaultPreset", "") if isinstance(permission, dict) else ""
+            preset_info["supported"] = True
             if sid:
                 projections = dshapi.projections(sid)
                 if isinstance(projections, dict):
                     values = dshapi._projection_values(projections)
+                    preset_info["current"] = str(values.get("agentPreset") or "")
+                    preset_info["selectable"] = bool(values.get("agentPresetSelectable"))
                     selection = values.get("modelSelection") if isinstance(values.get("modelSelection"), dict) else {}
                     candidate = selection.get("next") or selection.get("lastUsed") or projections.get("model")
                     if isinstance(candidate, dict):
@@ -1927,10 +1932,17 @@ class Handler(BaseHTTPRequestHandler):
                     permission_current = permissions.get("currentValue") or projections.get("permission") or projections.get("permissionPreset") or ""
             elif isinstance(catalog, dict) and isinstance(catalog.get("default"), dict):
                 current = catalog["default"]
+            try:
+                rows = dshapi.agent_presets()
+                preset_info["catalog"] = rows if isinstance(rows, list) else []
+            except dshapi.DshError:
+                pass
         model: dict[str, Any] = {"catalog": catalog, "current": current}
         if errors:
             model["error"] = "; ".join(errors)
-        return {"ok": True, "backend": backend, "model": model, "permission": {"catalog": permission, "current": permission_current}}
+        return {"ok": True, "backend": backend, "model": model,
+                "permission": {"catalog": permission, "current": permission_current},
+                "agentPreset": preset_info}
 
     def _cold_put(self) -> None:
         """Store one encrypted blob.

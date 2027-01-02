@@ -876,8 +876,27 @@ def agent_presets() -> Any:
 
 
 def select_preset(sid: str, preset: str) -> Any:
-    return _compat("agentPresets/select", {"agent": sid, "agentPreset": preset},
-                   {"sessionId": sid, "sid": sid, "preset": preset, "agentPreset": preset})
+    """Switch the Agent preset (标准/聊天/PTC/极简/创造) of a session.
+
+    DSH NEXT's ``agentPresets/select`` is agent-scoped: its wire argument is
+    ``agentId`` plus ``agentPreset`` (not ``agent``). Older builds may take
+    the legacy session-shaped argument, so fall back only on descriptor
+    mismatches; a real refusal (``agent-preset/locked``) is surfaced as-is.
+    """
+    shapes = (
+        {"agentId": sid, "agentPreset": preset},
+        {"agent": sid, "agentPreset": preset},
+        {"sessionId": sid, "sid": sid, "preset": preset, "agentPreset": preset},
+    )
+    last_error: DshError | None = None
+    for shape in shapes:
+        try:
+            return rpc("agentPresets/select", shape)
+        except DshError as exc:
+            last_error = exc
+            if not _descriptor_error(exc):
+                raise
+    raise last_error or DshError("DSH did not accept agentPresets/select")
 
 
 def state(sid: str) -> dict[str, Any]:

@@ -449,6 +449,38 @@ class DshApiTests(unittest.TestCase):
         self.assertIs(caught.exception, error)
         rpc.assert_called_once()
 
+    def test_select_preset_uses_agent_scoped_rpc(self) -> None:
+        with mock.patch.object(dshapi, "rpc", return_value="chat") as rpc:
+            value = dshapi.select_preset("session-123", "chat")
+        self.assertEqual(value, "chat")
+        rpc.assert_called_once_with("agentPresets/select", {
+            "agentId": "session-123", "agentPreset": "chat",
+        })
+
+    def test_select_preset_falls_back_through_legacy_shapes(self) -> None:
+        mismatch = dshapi.DshError(
+            'typert gateway: agentPresets/select: args fields do not match the descriptor: '
+            'missing "agentId"; unexpected "agent", "agentPreset"', "rpc_error")
+        with mock.patch.object(dshapi, "rpc", side_effect=[mismatch, mismatch, "standard"]) as rpc:
+            value = dshapi.select_preset("session-123", "standard")
+        self.assertEqual(value, "standard")
+        self.assertEqual(rpc.call_args_list, [
+            mock.call("agentPresets/select", {"agentId": "session-123", "agentPreset": "standard"}),
+            mock.call("agentPresets/select", {"agent": "session-123", "agentPreset": "standard"}),
+            mock.call("agentPresets/select", {
+                "sessionId": "session-123", "sid": "session-123",
+                "preset": "standard", "agentPreset": "standard",
+            }),
+        ])
+
+    def test_select_preset_surfaces_locked_refusal(self) -> None:
+        error = dshapi.DshError("agent-preset/locked: the session already ran under standard", "rpc_error")
+        with mock.patch.object(dshapi, "rpc", side_effect=error) as rpc:
+            with self.assertRaises(dshapi.DshError) as caught:
+                dshapi.select_preset("session-123", "chat")
+        self.assertIs(caught.exception, error)
+        rpc.assert_called_once()
+
     def test_messages_content_blocks(self) -> None:
         value = {"events": [{"id": "m1", "role": "assistant", "content": [{"type": "text", "text": "hello"}], "seq": 2}]}
         with mock.patch.object(dshapi, "rpc", return_value=value):
@@ -700,11 +732,11 @@ class ReleaseTests(unittest.TestCase):
         harmony = (root / "harmony" / "AppScope" / "app.json5").read_text(encoding="utf-8")
         cargo = (root / "rust" / "Cargo.toml").read_text(encoding="utf-8")
         self.assertIn(f'versionName="{version}"', manifest)
-        self.assertIn('versionCode="125"', manifest)
+        self.assertIn('versionCode="126"', manifest)
         handoff = (root / "HANDOFF.md").read_text(encoding="utf-8")
-        self.assertIn("versionCode 125", handoff)
+        self.assertIn("versionCode 126", handoff)
         self.assertIn(f"versionName: '{version}'", harmony)
-        self.assertIn("versionCode: 300115", harmony)
+        self.assertIn("versionCode: 300116", harmony)
         self.assertIn(f'version = "{version}"', cargo)
         artifacts = {
             "APK_SHA256": root / "DSHRemote-debug.apk",

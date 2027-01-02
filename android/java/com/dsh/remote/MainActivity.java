@@ -137,12 +137,15 @@ public final class MainActivity extends Activity {
     private int PAGE = 0xfff4f6fa, CARD = 0xffffffff, INK = 0xff172033, MUTED = 0xff697386, LINE = 0xffe1e6ef, BLUE = 0xff356fe5, BUBBLE = 0xffe8f0ff;
     private String sid = "", chatTitle = "", modelLabel = "模型", permLabel = "权限", sendMode = "auto", thinkMode = "duration";
     private JSONObject modelCatalog = new JSONObject(), permissionCatalog = new JSONObject();
+    private String presetLabel = "模式", presetId = "";
+    private boolean presetSelectable = false;
+    private JSONArray presetCatalog = new JSONArray();
     private JSONObject lastStats, lastGeneratedFiles;
     private ScrollView chatScroll;
     private boolean chatPendingBottom;
     private LinearLayout chatList;
     private TextView streamThinkView, streamTextView, pendingView, toolStatusView;
-    private TextView chatModelChip, chatPermissionChip, chatModeChip;
+    private TextView chatModelChip, chatPermissionChip, chatModeChip, chatPresetChip;
     private LinearLayout pendingPreviewBox;
     private EditText chatInput;
     private final StringBuilder streamBuf = new StringBuilder(), reasonBuf = new StringBuilder();
@@ -569,12 +572,16 @@ public final class MainActivity extends Activity {
     private void showChat(String id, String title) {
         if (currentPage != 2) pushNav(); currentPage = 2; sid = id; chatTitle = title; chatOpen = true; closeStream();
         lastStats = null; lastGeneratedFiles = null;
+        presetLabel = "模式"; presetId = ""; presetSelectable = false;
         headerTitle.setText(title); content.removeAllViews();
         LinearLayout chips = new LinearLayout(this);
+        chatPresetChip = chip(presetLabel, false); chatPresetChip.setOnClickListener(v -> showPresetPicker());
         chatModelChip = chip(modelLabel, false); chatModelChip.setOnClickListener(v -> showModelPicker());
         chatPermissionChip = chip(permLabel, false); chatPermissionChip.setOnClickListener(v -> showPermPicker());
         chatModeChip = chip("自动", false); chatModeChip.setOnClickListener(v -> showSteerPicker());
-        chips.addView(chatModelChip); chips.addView(chatPermissionChip); chips.addView(chatModeChip); content.addView(chips);
+        chips.addView(chatModelChip); chips.addView(chatPresetChip); chips.addView(chatPermissionChip); chips.addView(chatModeChip);
+        android.widget.HorizontalScrollView chipScroll = new android.widget.HorizontalScrollView(this);
+        chipScroll.setHorizontalScrollBarEnabled(false); chipScroll.addView(chips); content.addView(chipScroll);
         updateChatChips();
         chatScroll = new ScrollView(this); chatScroll.setFillViewport(true);
         chatScroll.getViewTreeObserver().addOnGlobalLayoutListener(() -> {
@@ -610,6 +617,7 @@ public final class MainActivity extends Activity {
     }
     private void updateChatChips() {
         if (chatModelChip != null) chatModelChip.setText(modelLabel);
+        if (chatPresetChip != null) chatPresetChip.setText(presetLabel);
         if (chatPermissionChip != null) chatPermissionChip.setText(permLabel);
         if (chatModeChip != null) chatModeChip.setText(sendMode.equals("steer") ? "插话" : sendMode.equals("queue") ? "排队" : "自动");
     }
@@ -858,6 +866,23 @@ public final class MainActivity extends Activity {
             modelLabel = currentModel.isEmpty() ? "模型" : currentModel;
             permissionCatalog = result.optJSONObject("permission") == null ? new JSONObject() : result.optJSONObject("permission").optJSONObject("catalog");
             permLabel = result.optJSONObject("permission") == null ? "权限" : result.optJSONObject("permission").optString("current", "权限");
+            JSONObject presetInfo = result.optJSONObject("agentPreset");
+            if (presetInfo == null || !presetInfo.optBoolean("supported", true)) {
+                presetId = ""; presetSelectable = false; presetLabel = "模式";
+                if (chatPresetChip != null) chatPresetChip.setVisibility(View.GONE);
+            } else {
+                presetId = presetInfo.optString("current", "");
+                presetSelectable = presetInfo.optBoolean("selectable", false);
+                JSONArray rows = presetInfo.optJSONArray("catalog");
+                if (rows != null) presetCatalog = rows;
+                String label = presetId;
+                for (int i = 0; i < presetCatalog.length(); i++) {
+                    JSONObject item = presetCatalog.optJSONObject(i);
+                    if (item != null && presetId.equals(item.optString("id", ""))) { label = item.optString("name", presetId); break; }
+                }
+                presetLabel = label == null || label.trim().isEmpty() ? "模式" : label.trim();
+                if (chatPresetChip != null) chatPresetChip.setVisibility(View.VISIBLE);
+            }
             updateChatChips();
         });
     }
@@ -886,6 +911,70 @@ public final class MainActivity extends Activity {
         String[] names = new String[options.length()]; for (int i = 0; i < names.length; i++) { Object item = options.opt(i); names[i] = item instanceof JSONObject ? ((JSONObject)item).optString("name", ((JSONObject)item).optString("id", ((JSONObject)item).optString("value"))) : String.valueOf(item); }
         choices("权限", names, which -> { Object item = options.opt(which); String id = item instanceof JSONObject ? ((JSONObject)item).optString("id", ((JSONObject)item).optString("value")) : String.valueOf(item);
             postSimple("/api/dsh/permission", json("sid", sid, "preset", id), () -> { permLabel = names[which]; updateChatChips(); toast("权限已更新"); }); });
+    }
+    private void showPresetPicker() {
+        if (presetCatalog == null || presetCatalog.length() == 0) {
+            async(() -> new JSONObject(httpGet("/api/dsh/presets")), result -> {
+                JSONArray rows = result.optJSONArray("presets"); if (rows != null) presetCatalog = rows;
+                if (presetCatalog.length() == 0) { toast("没有可用模式"); return; }
+                showPresetPicker();
+            });
+            return;
+        }
+        ArrayList<String> ids = new ArrayList<>(), labels = new ArrayList<>(), names = new ArrayList<>(), descriptions = new ArrayList<>();
+        for (int i = 0; i < presetCatalog.length(); i++) {
+            JSONObject item = presetCatalog.optJSONObject(i); if (item == null) continue;
+            String id = item.optString("id", "").trim(); if (id.isEmpty()) continue;
+            String name = item.optString("name", "").trim(); if (name.isEmpty()) name = id;
+            ids.add(id); names.add(name); labels.add(name + (id.equals(presetId) ? "（当前）" : ""));
+            descriptions.add(item.optString("description", "").trim());
+        }
+        if (ids.isEmpty()) { toast("没有可用模式"); return; }
+        ArrayAdapter<String> adapter = new ArrayAdapter<String>(this, android.R.layout.simple_list_item_2, android.R.id.text1, labels) {
+            @Override public View getView(int position, View convertView, ViewGroup parent) {
+                View view = super.getView(position, convertView, parent);
+                TextView title = view.findViewById(android.R.id.text1), detail = view.findViewById(android.R.id.text2);
+                if (title != null) title.setText(labels.get(position));
+                if (detail != null) {
+                    detail.setText(descriptions.get(position));
+                    detail.setVisibility(descriptions.get(position).isEmpty() ? View.GONE : View.VISIBLE);
+                    detail.setTextColor(MUTED);
+                }
+                return view;
+            }
+        };
+        new AlertDialog.Builder(this).setTitle(presetSelectable ? "选择模式" : "选择模式（当前会话已锁定）").setAdapter(adapter,
+            (d, which) -> applyPresetChoice(ids.get(which), names.get(which))).setNegativeButton("取消", null).show();
+    }
+    private void applyPresetChoice(String id, String name) {
+        if (id.isEmpty()) return;
+        if (id.equals(presetId)) { toast("当前已是「" + name + "」"); return; }
+        if (!presetSelectable) {
+            new AlertDialog.Builder(this).setTitle("当前会话不能换模式")
+                .setMessage("DSH 已在当前会话固定「" + presetLabel + "」，开始对话后不能中途切换。\n\n用「" + name + "」新建一个会话？")
+                .setNegativeButton("取消", null).setPositiveButton("新建会话", (d, w) -> createPresetSession(id, name)).show();
+            return;
+        }
+        if (pendingView != null) pendingView.setText("切换模式中…");
+        async(() -> new JSONObject(httpPost("/api/dsh/preset", json("sid", sid, "preset", id))), result -> {
+            if (result.optBoolean("ok")) {
+                presetId = id; presetLabel = name; updateChatChips();
+                if (pendingView != null) pendingView.setText("");
+                toast("模式已切换为「" + name + "」"); loadContext();
+            } else {
+                if (pendingView != null) pendingView.setText("");
+                toast(result.optString("error", "模式切换失败"));
+            }
+        }, error -> {
+            if (pendingView != null) pendingView.setText("");
+            toast(error);
+        });
+    }
+    private void createPresetSession(String id, String name) {
+        async(() -> new JSONObject(httpPost("/api/dsh/new", json("cwd", currentCwd(), "agentPreset", id))), result -> {
+            if (result.optBoolean("ok")) showChat(result.optString("sid"), name + " · 新会话");
+            else toast(result.optString("error", "新建会话失败"));
+        });
     }
     private void showSteerPicker() {
         choices("繁忙时发送方式", new String[]{"自动", "插话", "排队"}, which -> { sendMode = new String[]{"auto", "steer", "queue"}[which]; savePrefs(); updateChatChips(); toast("发送方式已保存"); });

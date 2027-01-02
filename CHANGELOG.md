@@ -4,6 +4,14 @@ All notable changes follow Keep a Changelog and Semantic Versioning.
 
 ## [Unreleased]
 
+## [1.3.1] - 2027-01-02
+
+### Added
+- Android chat top bar now has a 模式 (Agent Preset) chip showing the session's current DSH mode (标准模式 / 聊天模式 / PTC 模式 / 极简模式 / 创造模式). It lists every preset with its description and switches via `POST /api/dsh/preset` while DSH reports the session as selectable; once DSH has locked the mode after the first turn it explains why and offers to create a new session with the chosen preset instead. `GET /api/dsh/context` now returns `agentPreset` (`current`, `selectable`, `supported`, `catalog`).
+
+### Fixed
+- DSH NEXT mode switching: `agentPresets/select` is agent-scoped and takes `agentId` + `agentPreset`. `dshapi.select_preset` previously sent `agent` and always failed with HTTP 400 `args fields do not match the descriptor`, so `/api/dsh/preset` could never switch modes. The modern `agentId` shape is used first, legacy shapes remain as descriptor-mismatch fallbacks, and real refusals (for example an already-started session) are surfaced unchanged.
+
 ## [1.3.0] - 2027-01-02
 
 ### Added
