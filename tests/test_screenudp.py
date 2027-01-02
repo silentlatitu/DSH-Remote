@@ -359,9 +359,11 @@ class PersistentCaptureLoopTests(unittest.TestCase):
         self.assertTrue(self.wait_until(lambda: self.read_frame() is not None))
         self.assertEqual(self.one_shot, [])
 
-    def test_loop_dying_before_first_frame_falls_back_to_one_shot(self) -> None:
+    def test_loop_dying_before_first_frame_uses_one_shot_and_retries(self) -> None:
+        attempts: list[dict] = []
+
         def broken_factory(**kwargs):
-            self.commands.append(kwargs)
+            attempts.append(kwargs)
             return [sys.executable, "-c", "pass"]
 
         self.server.stop()
@@ -371,9 +373,44 @@ class PersistentCaptureLoopTests(unittest.TestCase):
         self.send_sub()
         self.assertEqual(self.read_frame(), self.jpeg)
         self.assertTrue(self.wait_until(lambda: len(self.one_shot) >= 1))
-        self.assertTrue(self.server.stream_broken)
         self.assertEqual(self.one_shot[0]["width"], 640)
-        self.assertEqual(self.server.groups, {})
+        # The dead loop is retried (with backoff) instead of abandoning the
+        # native stream forever, while the subscriber is still served by the
+        # one-shot capture path.
+        self.assertTrue(self.wait_until(lambda: len(attempts) >= 2, 4.0),
+                        "a capture loop that died before its first frame was not retried")
+        self.assertFalse(self.server.stream_broken)
+        self.assertTrue(self.server.streams_enabled())
+        self.assertTrue(self.wait_until(lambda: self.server.groups == {}, 2.0))
+
+    def test_capture_loop_recovers_after_a_transient_failure(self) -> None:
+        attempts: list[dict] = []
+
+        def flaky_factory(**kwargs):
+            attempts.append(kwargs)
+            if len(attempts) == 1:
+                return [sys.executable, "-c", "pass"]
+            state = os.path.join(self.root, f"flaky{len(attempts)}")
+            os.makedirs(state, exist_ok=True)
+            return [sys.executable, str(FAKE_LOOP), "--state", state,
+                    "--fps", str(kwargs.get("fps", 60)), "--width", str(kwargs.get("width", 1280))]
+
+        self.server.stop()
+        self.server = screenudp.ScreenUdp(0, self.capture, self.roles.get, timeout=3.0,
+                                          capture_loop=flaky_factory)
+        self.server.start()
+        self.send_sub()
+        self.assertTrue(self.wait_until(lambda: len(attempts) >= 2, 4.0),
+                        "the capture loop was not retried after a transient failure")
+        deadline = time.monotonic() + 4.0
+        recovered = None
+        while time.monotonic() < deadline:
+            frame = self.read_frame(timeout=1.0)
+            if frame is not None and frame != self.jpeg:
+                recovered = frame
+                break
+        self.assertIsNotNone(recovered, "no frame from the restarted capture loop")
+        self.assertGreater(self.sequence(recovered), 0)
 
     def test_stop_closes_the_capture_loop(self) -> None:
         self.send_sub()

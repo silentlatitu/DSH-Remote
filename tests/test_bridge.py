@@ -700,11 +700,11 @@ class ReleaseTests(unittest.TestCase):
         harmony = (root / "harmony" / "AppScope" / "app.json5").read_text(encoding="utf-8")
         cargo = (root / "rust" / "Cargo.toml").read_text(encoding="utf-8")
         self.assertIn(f'versionName="{version}"', manifest)
-        self.assertIn('versionCode="124"', manifest)
+        self.assertIn('versionCode="125"', manifest)
         handoff = (root / "HANDOFF.md").read_text(encoding="utf-8")
-        self.assertIn("versionCode 124", handoff)
+        self.assertIn("versionCode 125", handoff)
         self.assertIn(f"versionName: '{version}'", harmony)
-        self.assertIn("versionCode: 300114", harmony)
+        self.assertIn("versionCode: 300115", harmony)
         self.assertIn(f'version = "{version}"', cargo)
         artifacts = {
             "APK_SHA256": root / "DSHRemote-debug.apk",

@@ -638,12 +638,14 @@ class ScreenUdp:
                 reason = group.loop.error
                 self._close_group(key)
                 if not produced:
-                    _debug(f"dead group {key} before first frame error={reason} -> stream_broken")
+                    _debug(f"dead group {key} before first frame error={reason} -> retry later")
                     LOGGER.warning("screen-udp capture loop exited before its first frame (%s); "
-                                   "falling back to one-shot capture", reason)
-                    self.stream_broken = True
-                    return
-                LOGGER.warning("screen-udp capture loop exited (%s); restarting shortly", reason)
+                                   "falling back to one-shot capture and retrying shortly", reason)
+                else:
+                    LOGGER.warning("screen-udp capture loop exited (%s); restarting shortly", reason)
+                # Either way a transient capture-loop failure is retried after
+                # a short backoff; until then subscribers stay on the one-shot
+                # capture path instead of losing the native stream forever.
                 self._next_spawn_at = self.clock() + 1.0
                 _debug(f"dead group {key} error={reason} -> respawn at {self._next_spawn_at}")
                 continue

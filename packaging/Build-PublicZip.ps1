@@ -11,7 +11,7 @@ if (Test-Path $Stage) { Remove-Item $Stage -Recurse -Force }
 New-Item $Stage -ItemType Directory | Out-Null
 $excludeNames = @('.git', '__pycache__', '.build', 'build', 'dist', '.idea', '.hvigor', '.android-sdk', '.venv', '.cargo', '.rustup', '.tools', 'target', '.ruff_cache', '.debug-keystore', '.rust-tmp', '.test-tmp')
 $excludeFiles = @('bridge-token.txt', 'tunnel_url.txt', 'file_roots.json', 'freelane.py', 'cloudflared.exe', 'dsh-remote-native-new.exe', 'security.json', '.local.properties', '.DS_Store')
-$excludePatterns = @('audit*.jsonl', '*.tmp')
+$excludePatterns = @('audit*.jsonl', '*.tmp', 'native-screen-*.jpg')
 $excludeExtensions = @('.log', '.pyc', '.idsig', '.keystore', '.zip')
 Get-ChildItem $Root -Recurse -File | ForEach-Object {
     $relative = $_.FullName.Substring($Root.Length).TrimStart('\')

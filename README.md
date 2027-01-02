@@ -7,7 +7,7 @@
 在手机上继续你的 AI 会话、翻文件、开终端、看桌面、敲键盘——顺手遥控整台电脑。
 一个 App，接上 DSH NEXT / DeepSeek Harness、Kimi Code，还有本地跑的 LocalMaxxer。
 
-[![version](https://img.shields.io/badge/version-1.2.4-356fe5)](CHANGELOG.md)
+[![version](https://img.shields.io/badge/version-1.3.0-356fe5)](CHANGELOG.md)
 [![platform](https://img.shields.io/badge/Windows-10%2F11-0078D4)]()
 [![android](https://img.shields.io/badge/Android-7.0%2B-3DDC84)]()
 [![harmony](https://img.shields.io/badge/HarmonyOS-API%2012-0A59F7)]()
