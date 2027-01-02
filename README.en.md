@@ -18,23 +18,6 @@ Keep your AI sessions going from your phone — browse files, open a terminal, w
 
 ---
 
-## 📸 At a glance
-
-![DSH Remote demo](docs/screenshots/demo.gif)
-
-<p align="center">
-  <img src="docs/screenshots/sessions.png" width="220" alt="Session list">
-  <img src="docs/screenshots/chat.png" width="220" alt="Chat">
-  <img src="docs/screenshots/cast.png" width="220" alt="Screen casting">
-</p>
-<p align="center">
-  <img src="docs/screenshots/cast-keyboard.png" width="220" alt="107-key on-screen keyboard">
-  <img src="docs/screenshots/cast-keymouse.png" width="220" alt="Simulated mouse touchpad">
-  <img src="docs/screenshots/drawer.png" width="220" alt="Drawer menu">
-</p>
-
-> Real device screenshots (Huawei ANA-AN00). The GIF walks through: session list → chat → casting → 107-key keyboard → mouse touchpad.
-
 ## ✨ Why DSH Remote
 
 - **A second screen for your agent**: live replies, thinking, tool status — whatever happens on the desktop shows up on the phone.
