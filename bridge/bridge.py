@@ -1716,6 +1716,11 @@ class Handler(BaseHTTPRequestHandler):
             self.send_json(TERMINAL.get(self.q1("id")).read(int(self.q1("since", "0"))))
         elif route == "/api/terminal/history":
             self.send_json({"ok": True, "items": TERMINAL.history(self.q1("id"))})
+        elif route == "/api/terminal/shells":
+            shells = terminal.available_shells()
+            self.send_json({"ok": True, "shells": shells,
+                            "default": "cmd" if "cmd" in shells else (shells[0] if shells else ""),
+                            "conpty": terminal.conpty_available()})
         elif route == "/api/shell/read":
             self.send_json(SHELL.read(int(self.q1("since", "0"))))
         elif route == "/api/screens":

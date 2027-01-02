@@ -147,9 +147,14 @@ class TerminalTests(unittest.TestCase):
             try:
                 manager.start("cmd" if os.name == "nt" else "bash", "one")
                 manager.start("cmd" if os.name == "nt" else "bash", "two")
-                manager.get("one").write("echo DSH_TERMINAL_OK\x1b[31m\r\n" if os.name == "nt" else "printf 'DSH_TERMINAL_OK\\033[31m\\n'\n")
+                if os.name == "nt":
+                    # Emit SGR from a program: ConPTY consumes typed ESC input as a
+                    # control sequence but passes program output through unchanged.
+                    manager.get("one").write(f'"{sys.executable}" -c "print(\'DSH\' + \'_TERMINAL_OK\' + chr(27) + \'[31mRED\')"\r\n')
+                else:
+                    manager.get("one").write("printf 'DSH_TERMINAL_OK\\033[31m\\n'\n")
                 manager.get("one").resize(100, 40)
-                deadline = time.monotonic() + 5
+                deadline = time.monotonic() + 10
                 while time.monotonic() < deadline:
                     result = manager.get("one").read(0)
                     if "DSH_TERMINAL_OK" in result["data"]:
@@ -162,6 +167,118 @@ class TerminalTests(unittest.TestCase):
                 self.assertEqual(len(manager.history("one")), 1)
             finally:
                 manager.close_all()
+
+    @unittest.skipUnless(os.name == "nt", "Windows backend selection")
+    def test_conpty_is_default_and_pipe_can_be_forced(self) -> None:
+        if not terminal.conpty_available():
+            self.skipTest("ConPTY is not available on this host")
+        with tempfile.TemporaryDirectory() as directory, mock.patch.dict(os.environ):
+            os.environ.pop("DSH_TERMINAL_BACKEND", None)
+            manager = terminal.TerminalManager(Path(directory))
+            try:
+                manager.start("cmd", "modern")
+                self.assertEqual(manager.get("modern").backend.name, "conpty")
+                self.assertEqual(manager.get("modern").public()["backend"], "conpty")
+                with mock.patch.dict(os.environ, {"DSH_TERMINAL_BACKEND": "pipe"}):
+                    manager.start("cmd", "legacy")
+                    self.assertEqual(manager.get("legacy").backend.name, "pipe")
+            finally:
+                manager.close_all()
+
+    @unittest.skipUnless(os.name == "nt", "Windows backend fallback")
+    def test_conpty_failure_falls_back_to_pipe_unless_forced(self) -> None:
+        with tempfile.TemporaryDirectory() as directory, mock.patch.dict(os.environ):
+            os.environ.pop("DSH_TERMINAL_BACKEND", None)
+            manager = terminal.TerminalManager(Path(directory))
+            try:
+                with mock.patch.object(terminal, "ConPTY", side_effect=RuntimeError("conpty_unavailable_test")):
+                    manager.start("cmd", "fallback")
+                    session = manager.get("fallback")
+                    self.assertEqual(session.backend.name, "pipe")
+                    self.assertEqual(session.fallback_reason, "conpty_unavailable_test")
+                    self.assertEqual(session.public()["fallbackReason"], "conpty_unavailable_test")
+                with mock.patch.dict(os.environ, {"DSH_TERMINAL_BACKEND": "conpty"}):
+                    with mock.patch.object(terminal, "ConPTY", side_effect=RuntimeError("conpty_unavailable_test")):
+                        with self.assertRaises(RuntimeError):
+                            manager.start("cmd", "forced")
+            finally:
+                manager.close_all()
+
+    @staticmethod
+    def _wait_terminal(session, needle: str, timeout: float = 30.0) -> str:
+        deadline = time.monotonic() + timeout
+        data = ""
+        while time.monotonic() < deadline:
+            data = session.read(0)["data"]
+            if needle in data:
+                return data
+            time.sleep(.05)
+        raise AssertionError(f"timed out waiting for {needle!r}; tail={data[-500:]!r}")
+
+    @unittest.skipUnless(os.name == "nt", "Windows ConPTY")
+    def test_conpty_python_is_interactive_in_cmd_and_powershell(self) -> None:
+        if not terminal.conpty_available():
+            self.skipTest("ConPTY is not available on this host")
+        # Build the marker at runtime so the echoed command line cannot match.
+        program = sys.executable
+        with tempfile.TemporaryDirectory() as directory, mock.patch.dict(os.environ):
+            os.environ.pop("DSH_TERMINAL_BACKEND", None)
+            manager = terminal.TerminalManager(Path(directory))
+            try:
+                manager.start("cmd", "conpty-cmd")
+                session = manager.get("conpty-cmd")
+                self.assertEqual(session.backend.name, "conpty")
+                session.resize(100, 40)
+                session.write(f'"{program}" -c "import sys; print(\'ISA\' + \'TTY=\' + str(sys.stdout.isatty()))"\r\n')
+                self._wait_terminal(session, "ISATTY=True")
+                session.write(f'"{program}" -c "import shutil; s=shutil.get_terminal_size(); print(\'SIZE\' + \'=\' + str(s.columns) + \'x\' + str(s.lines))"\r\n')
+                self._wait_terminal(session, "SIZE=100x40")
+                session.write(f'"{program}"\r\n')
+                self._wait_terminal(session, ">>>")
+                session.write("print('PYS' + 'UM=' + str(1+1))\r\n")
+                self._wait_terminal(session, "PYSUM=2")
+                session.write("exit()\r\n")
+
+                manager.start("powershell", "conpty-powershell")
+                other = manager.get("conpty-powershell")
+                self.assertEqual(other.backend.name, "conpty")
+                other.write(f"& '{program}' -c \"import sys; print('PSISA' + 'TTY=' + str(sys.stdout.isatty()))\"\r\n")
+                self._wait_terminal(other, "PSISATTY=True")
+                other.write(f"& '{program}'\r\n")
+                self._wait_terminal(other, ">>>")
+                other.write("print('PS' + 'UM=' + str(40+2))\r\n")
+                self._wait_terminal(other, "PSUM=42")
+                other.write("exit()\r\n")
+            finally:
+                manager.close_all()
+        self.assertFalse(session.reader.is_alive())
+
+    def test_available_shells_and_dynamic_conpty_capability(self) -> None:
+        if os.name == "nt":
+            shells = terminal.available_shells()
+            self.assertIn("cmd", shells)
+            self.assertIn("powershell", shells)
+        with mock.patch.object(terminal, "conpty_available", return_value=False):
+            snapshot = system.diagnostics("test", 1, [], lambda: None)
+            self.assertIs(snapshot["capabilities"]["conpty"], False)
+        with mock.patch.object(terminal, "conpty_available", return_value=True):
+            snapshot = system.diagnostics("test", 1, [], lambda: None)
+            self.assertIs(snapshot["capabilities"]["conpty"], True)
+        self.assertIsInstance(snapshot["capabilities"]["terminalShells"], list)
+
+    def test_android_terminal_shell_picker(self) -> None:
+        source = (Path(__file__).resolve().parents[1] / "android" / "java" / "com" / "dsh" / "remote" / "MainActivity.java").read_text(encoding="utf-8")
+        self.assertIn("/api/terminal/shells", source)
+        self.assertIn('"选择 shell"', source)
+        self.assertIn("shell：", source)
+        self.assertIn("▾", source)
+        self.assertIn('prefs.getString("terminalShell", "cmd")', source)
+        self.assertIn('putString("terminalShell", terminalShell)', source)
+        self.assertIn('json("shell", terminalShell)', source)
+        self.assertIn("/api/shell/open", source)
+        self.assertIn("/api/shell/write", source)
+        self.assertIn("/api/shell/read?since=", source)
+        self.assertIn("/api/shell/close", source)
 
 
 class TransferTests(unittest.TestCase):
@@ -557,7 +674,9 @@ class ReleaseTests(unittest.TestCase):
         harmony = (root / "harmony" / "AppScope" / "app.json5").read_text(encoding="utf-8")
         cargo = (root / "rust" / "Cargo.toml").read_text(encoding="utf-8")
         self.assertIn(f'versionName="{version}"', manifest)
-        self.assertIn('versionCode="120"', manifest)
+        self.assertIn('versionCode="121"', manifest)
+        handoff = (root / "HANDOFF.md").read_text(encoding="utf-8")
+        self.assertIn("versionCode 121", handoff)
         self.assertIn(f"versionName: '{version}'", harmony)
         self.assertIn("versionCode: 300114", harmony)
         self.assertIn(f'version = "{version}"', cargo)

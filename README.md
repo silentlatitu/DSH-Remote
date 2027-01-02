@@ -19,6 +19,23 @@
 
 ---
 
+## 📸 一眼看懂
+
+![DSH Remote 演示](docs/screenshots/demo.gif)
+
+<p align="center">
+  <img src="docs/screenshots/sessions.png" width="220" alt="会话列表">
+  <img src="docs/screenshots/chat.png" width="220" alt="聊天">
+  <img src="docs/screenshots/cast.png" width="220" alt="投屏">
+</p>
+<p align="center">
+  <img src="docs/screenshots/cast-keyboard.png" width="220" alt="107 键模拟键盘">
+  <img src="docs/screenshots/cast-keymouse.png" width="220" alt="模拟鼠标触控板">
+  <img src="docs/screenshots/drawer.png" width="220" alt="侧边菜单">
+</p>
+
+> 真机截图（华为 ANA-AN00 · Android / HarmonyOS）。上面是 5 帧动图：会话列表 → 聊天 → 投屏 → 107 键模拟键盘 → 模拟鼠标触控板。
+
 ## ✨ 为什么是它
 
 - **手机 = 第二块屏**：会话、思考过程、工具状态、流式回复——桌面上发生什么，手机上就看到什么。

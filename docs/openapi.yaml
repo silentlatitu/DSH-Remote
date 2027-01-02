@@ -350,6 +350,10 @@ paths:
   /api/shell/close:
     post:
       responses: { '200': { $ref: '#/components/responses/Json' }, default: { $ref: '#/components/responses/Error' } }
+  /api/terminal/shells:
+    get:
+      description: Shells the host can launch (cmd/powershell and, when installed, wsl/bash) plus ConPTY availability.
+      responses: { '200': { $ref: '#/components/responses/Json' }, default: { $ref: '#/components/responses/Error' } }
   /api/client/exit:
     post:
       responses: { '200': { $ref: '#/components/responses/Json' } }

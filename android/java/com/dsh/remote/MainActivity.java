@@ -157,6 +157,7 @@ public final class MainActivity extends Activity {
     private String terminalShell = "cmd";
     private int terminalPos;
     private boolean terminalOpen;
+    private int terminalPollToken;
     volatile int screenMonitor = -1, screenQuality = 92, screenDelay = 33;
     private String voiceSessionId = "";
 
@@ -198,6 +199,7 @@ public final class MainActivity extends Activity {
         fontScale = prefs.getInt("fontScale", 100);
         sendMode = prefs.getString("sendMode", "auto");
         thinkMode = prefs.getString("thinkMode", "duration");
+        terminalShell = prefs.getString("terminalShell", "cmd");
         String collapsed = prefs.getString("collapsedGroups", "");
         collapsedGroups.addAll(Arrays.asList(collapsed.split("\\u0001")));
         restoreEndpoints();
@@ -208,6 +210,7 @@ public final class MainActivity extends Activity {
             .putString("connMode", connMode).putBoolean("themeDark", themeDark).putBoolean("showArchived", showArchived)
             .putBoolean("showMemes", showMemes).putInt("accent", accent).putInt("fontScale", fontScale)
             .putString("sendMode", sendMode).putString("thinkMode", thinkMode)
+            .putString("terminalShell", terminalShell)
             .putString("collapsedGroups", TextUtils.join("\u0001", collapsedGroups)).apply();
     }
 
@@ -1329,13 +1332,43 @@ public final class MainActivity extends Activity {
         }
     }
     private void openTerminal() {
-        pushNav(); currentPage = 11; LinearLayout page = pageBody(page("终端")); TextView output = tv("", 12, INK); output.setTypeface(android.graphics.Typeface.MONOSPACE); output.setTextIsSelectable(true); page.addView(output);
-        EditText command = input("输入命令", ""); page.addView(command); page.addView(button("打开终端", v -> postSimple("/api/shell/open", json("shell", terminalShell), () -> { terminalOpen = true; terminalPos = 0; pollTerminal(output); })));
-        page.addView(button("发送", v -> { postSimple("/api/shell/write", json("data", command.getText().toString() + "\r\n", "echo", false), () -> command.setText("")); }));
-        page.addView(button("关闭终端", v -> { terminalOpen = false; postSimple("/api/shell/close", new JSONObject(), () -> toast("终端已关闭")); }));
+        // Ask the bridge which shells this host can actually launch (cmd and
+        // powershell always; wsl/bash only when installed).
+        async(() -> new JSONObject(httpGet("/api/terminal/shells")), result -> {
+            List<String> shells = new ArrayList<>();
+            JSONArray rows = result.optJSONArray("shells");
+            if (rows != null) for (int i = 0; i < rows.length(); i++) { String shell = rows.optString(i); if (!shell.isEmpty() && !shells.contains(shell)) shells.add(shell); }
+            if (shells.isEmpty()) shells.addAll(Arrays.asList("cmd", "powershell"));
+            if (!shells.contains(terminalShell)) terminalShell = shells.get(0);
+            showTerminalPage(shells);
+        }, error -> showTerminalPage(new ArrayList<>(Arrays.asList("cmd", "powershell"))));
     }
-    private void pollTerminal(TextView output) {
-        if (!terminalOpen || currentPage != 11) return; async(() -> new JSONObject(httpGet("/api/shell/read?since=" + terminalPos)), result -> { output.append(Ansi.render(result.optString("data"), INK)); terminalPos = result.optInt("pos", terminalPos); ui.postDelayed(() -> pollTerminal(output), 700); });
+    private void showTerminalPage(List<String> shells) {
+        pushNav(); currentPage = 11; LinearLayout page = pageBody(page("终端")); TextView output = tv("", 12, INK); output.setTypeface(android.graphics.Typeface.MONOSPACE); output.setTextIsSelectable(true); page.addView(output);
+        TextView picker = tv("shell：" + terminalShell + " ▾", 15, BLUE); picker.setPadding(dp(8), dp(10), dp(8), dp(10)); picker.setContentDescription("选择 shell");
+        picker.setOnClickListener(v -> choices("选择 shell", shells.toArray(new String[0]), which -> {
+            terminalShell = shells.get(which); prefs.edit().putString("terminalShell", terminalShell).apply();
+            picker.setText("shell：" + terminalShell + " ▾");
+        }));
+        page.addView(picker);
+        page.addView(tv("选好 shell 后点「打开终端」。ConPTY 提供真正的交互式终端，可直接运行 python。", 12, MUTED));
+        EditText command = input("输入命令", ""); page.addView(command);
+        page.addView(button("打开终端", v -> {
+            final int token = ++terminalPollToken;
+            postSimple("/api/shell/open", json("shell", terminalShell), () -> {
+                if (token != terminalPollToken) return;
+                terminalOpen = true; terminalPos = 0; output.setText(""); pollTerminal(output, token);
+            });
+        }));
+        page.addView(button("发送", v -> { postSimple("/api/shell/write", json("data", command.getText().toString() + "\r\n", "echo", false), () -> command.setText("")); }));
+        page.addView(button("关闭终端", v -> { terminalOpen = false; terminalPollToken++; postSimple("/api/shell/close", new JSONObject(), () -> toast("终端已关闭")); }));
+    }
+    private void pollTerminal(TextView output, int token) {
+        if (!terminalOpen || currentPage != 11 || token != terminalPollToken) return;
+        async(() -> new JSONObject(httpGet("/api/shell/read?since=" + terminalPos)), result -> {
+            if (token != terminalPollToken) return;
+            output.append(Ansi.render(result.optString("data"), INK)); terminalPos = result.optInt("pos", terminalPos); ui.postDelayed(() -> pollTerminal(output, token), 700);
+        });
     }
 
     private void openFun() {

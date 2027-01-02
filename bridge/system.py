@@ -12,6 +12,8 @@ import time
 import zipfile
 from typing import Any
 
+import terminal
+
 
 RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
 
@@ -25,7 +27,8 @@ def diagnostics(version: str, port: int, endpoints: list[dict[str, Any]], rpc_pr
         rpc["error"] = type(exc).__name__
     return {"ok": True, "version": version, "python": sys.version.split()[0], "platform": platform.platform(),
             "host": socket.gethostname(), "time": time.time(), "port": port, "endpoints": endpoints, "rpc": rpc,
-            "capabilities": {"clipboard": os.name == "nt", "audio": os.name == "nt", "conpty": False,
+            "capabilities": {"clipboard": os.name == "nt", "audio": os.name == "nt",
+                             "conpty": terminal.conpty_available(), "terminalShells": terminal.available_shells(),
                              "mdns": True, "tray": os.name == "nt", "pdf": True}}
 
 

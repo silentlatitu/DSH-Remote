@@ -5,8 +5,10 @@ import codecs
 import ctypes
 from ctypes import wintypes
 import json
+import logging
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import threading
 import time
@@ -41,6 +43,7 @@ class ConPTY:
         self.name = "conpty"
         self.kernel = ctypes.windll.kernel32
         self._prototypes()
+        self._closed = False
         self.input_read = ctypes.c_void_p()
         self.input_write = ctypes.c_void_p()
         self.output_read = ctypes.c_void_p()
@@ -51,31 +54,56 @@ class ConPTY:
         if not self.kernel.CreatePipe(ctypes.byref(self.input_read), ctypes.byref(self.input_write), None, 0):
             raise RuntimeError("conpty_pipe_failed")
         if not self.kernel.CreatePipe(ctypes.byref(self.output_read), ctypes.byref(self.output_write), None, 0):
+            self.kernel.CloseHandle(self.input_read)
+            self.kernel.CloseHandle(self.input_write)
             raise RuntimeError("conpty_pipe_failed")
         result = self.kernel.CreatePseudoConsole(_COORD(cols, rows), self.input_read, self.output_write, 0, ctypes.byref(self.console))
+        # The pseudoconsole keeps its own duplicates of these ends.
         self.kernel.CloseHandle(self.input_read)
         self.kernel.CloseHandle(self.output_write)
+        self.input_read = ctypes.c_void_p()
+        self.output_write = ctypes.c_void_p()
         if result != 0:
+            self._close_handles()
             raise RuntimeError(f"conpty_create_failed:{result}")
-        size = ctypes.c_size_t()
-        self.kernel.InitializeProcThreadAttributeList(None, 1, 0, ctypes.byref(size))
-        self.attributes = ctypes.create_string_buffer(size.value)
-        if not self.kernel.InitializeProcThreadAttributeList(self.attributes, 1, 0, ctypes.byref(size)):
-            raise RuntimeError("conpty_attributes_failed")
-        if not self.kernel.UpdateProcThreadAttribute(self.attributes, 0, 0x00020016, ctypes.byref(self.console), ctypes.sizeof(self.console), None, None):
-            raise RuntimeError("conpty_attribute_failed")
-        startup = _STARTUPINFOEX()
-        startup.cb = ctypes.sizeof(startup)
-        startup.attributes = ctypes.addressof(self.attributes)
-        info = _PROCESS_INFORMATION()
-        created = self.kernel.CreateProcessW(None, command, None, None, False, 0x00080000,
-                                            None, None, ctypes.byref(startup), ctypes.byref(info))
-        self.kernel.DeleteProcThreadAttributeList(self.attributes)
-        if not created:
-            raise RuntimeError("conpty_process_failed")
-        self.process = ctypes.c_void_p(info.process)
-        self.thread = ctypes.c_void_p(info.thread)
-        self.kernel.CloseHandle(self.thread)
+        try:
+            size = ctypes.c_size_t()
+            self.kernel.InitializeProcThreadAttributeList(None, 1, 0, ctypes.byref(size))
+            self.attributes = ctypes.create_string_buffer(size.value)
+            if not self.kernel.InitializeProcThreadAttributeList(self.attributes, 1, 0, ctypes.byref(size)):
+                raise RuntimeError("conpty_attributes_failed")
+            # PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE wants the HPCON value itself as
+            # lpValue (not a pointer to a HPCON variable). Passing &console leaves
+            # the child attached to a brand-new hidden console with no output.
+            if not self.kernel.UpdateProcThreadAttribute(self.attributes, 0, 0x00020016,
+                                                         ctypes.c_void_p(self.console.value),
+                                                         ctypes.sizeof(self.console), None, None):
+                raise RuntimeError("conpty_attribute_failed")
+            startup = _STARTUPINFOEX()
+            startup.cb = ctypes.sizeof(startup)
+            startup.attributes = ctypes.addressof(self.attributes)
+            # Without STARTF_USESTDHANDLES a console child inherits the parent's
+            # standard handles. The bridge runs with redirected logs/pipes, so the
+            # shell would write there instead of the pseudoconsole (python's
+            # sys.stdout.isatty() would be False). Explicit NULL handles make the
+            # child bind stdin/stdout/stderr to its new console.
+            startup.flags = 0x00000100
+            info = _PROCESS_INFORMATION()
+            command_line = ctypes.create_unicode_buffer(command)
+            created = self.kernel.CreateProcessW(None, command_line, None, None, False, 0x00080000,
+                                                None, None, ctypes.byref(startup), ctypes.byref(info))
+            self.kernel.DeleteProcThreadAttributeList(self.attributes)
+            if not created:
+                raise RuntimeError("conpty_process_failed")
+            self.process = ctypes.c_void_p(info.process)
+            self.thread = ctypes.c_void_p(info.thread)
+            self.kernel.CloseHandle(self.thread)
+            self.thread = ctypes.c_void_p()
+        except BaseException:
+            # Never leave an orphaned headless conhost / cmd behind when session
+            # creation fails half way (for example when ConPTY is disabled by policy).
+            self.close()
+            raise
 
     def _prototypes(self) -> None:
         k = self.kernel
@@ -95,6 +123,21 @@ class ConPTY:
         k.WaitForSingleObject.argtypes = [ctypes.c_void_p, wintypes.DWORD]
         k.GetExitCodeProcess.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
         k.CloseHandle.argtypes = [ctypes.c_void_p]
+        k.CreateProcessW.argtypes = [wintypes.LPCWSTR, wintypes.LPWSTR, ctypes.c_void_p, ctypes.c_void_p,
+                                     wintypes.BOOL, wintypes.DWORD, ctypes.c_void_p, wintypes.LPCWSTR,
+                                     ctypes.c_void_p, ctypes.c_void_p]
+        k.CreatePipe.restype = wintypes.BOOL
+        k.InitializeProcThreadAttributeList.restype = wintypes.BOOL
+        k.UpdateProcThreadAttribute.restype = wintypes.BOOL
+        k.DeleteProcThreadAttributeList.restype = None
+        k.ReadFile.restype = wintypes.BOOL
+        k.PeekNamedPipe.restype = wintypes.BOOL
+        k.WriteFile.restype = wintypes.BOOL
+        k.WaitForSingleObject.restype = wintypes.DWORD
+        k.GetExitCodeProcess.restype = wintypes.BOOL
+        k.CloseHandle.restype = wintypes.BOOL
+        k.TerminateProcess.argtypes = [ctypes.c_void_p, wintypes.UINT]
+        k.TerminateProcess.restype = wintypes.BOOL
 
     def available(self) -> int:
         available = wintypes.DWORD()
@@ -127,15 +170,31 @@ class ConPTY:
     def alive(self) -> bool:
         return bool(self.process.value) and self.kernel.WaitForSingleObject(self.process, 0) == 0x00000102
 
-    def close(self) -> None:
+    def stop(self) -> None:
+        """Close the pseudoconsole and reap the attached process, keeping pipe handles."""
         if self.console.value:
             self.kernel.ClosePseudoConsole(self.console)
             self.console = ctypes.c_void_p()
-        for name in ("input_write", "output_read", "process"):
-            handle = getattr(self, name)
-            if handle.value:
+        if self.process.value:
+            # ClosePseudoConsole signals the client to exit. Wait before dropping
+            # process handles so the session is not reported closed too early.
+            if self.kernel.WaitForSingleObject(self.process, 2000) == 0x00000102:
+                self.kernel.TerminateProcess(self.process, 1)
+                self.kernel.WaitForSingleObject(self.process, 1000)
+
+    def _close_handles(self) -> None:
+        for name in ("input_write", "output_read", "process", "thread"):
+            handle = getattr(self, name, None)
+            if handle is not None and handle.value:
                 self.kernel.CloseHandle(handle)
                 setattr(self, name, ctypes.c_void_p())
+
+    def close(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        self.stop()
+        self._close_handles()
 
 
 class PipePTY:
@@ -159,17 +218,60 @@ class PipePTY:
     def alive(self) -> bool:
         return self.proc.poll() is None
 
-    def close(self) -> None:
+    def stop(self) -> None:
         if self.alive():
             self.proc.terminate()
             try:
                 self.proc.wait(timeout=1)
             except subprocess.TimeoutExpired:
                 self.proc.kill()
+
+    def close(self) -> None:
+        self.stop()
         if self.proc.stdin:
             self.proc.stdin.close()
         if self.proc.stdout:
             self.proc.stdout.close()
+
+
+LAST_FALLBACK_REASON = ""
+
+
+def backend_preference() -> str:
+    """Return 'pipe', 'conpty' or 'auto' (Windows defaults to ConPTY)."""
+    value = os.environ.get("DSH_TERMINAL_BACKEND", "").strip().lower()
+    return value if value in {"pipe", "conpty"} else "auto"
+
+
+def conpty_available() -> bool:
+    """Best-effort capability probe used by /api/diagnostics."""
+    if os.name != "nt" or backend_preference() == "pipe":
+        return False
+    try:
+        kernel = ctypes.windll.kernel32
+        return all(hasattr(kernel, name) for name in
+                   ("CreatePseudoConsole", "ResizePseudoConsole", "ClosePseudoConsole"))
+    except (AttributeError, OSError):
+        return False
+
+
+def available_shells() -> list[str]:
+    """Shells the host can actually launch; the Android picker only offers these."""
+    if os.name != "nt":
+        return ["bash"] if os.path.exists("/bin/bash") else []
+    system_root = os.environ.get("SystemRoot") or os.environ.get("WINDIR") or r"C:\Windows"
+    system32 = os.path.join(system_root, "System32")
+    candidates = {
+        "cmd": ("cmd.exe", os.path.join(system32, "cmd.exe")),
+        "powershell": ("powershell.exe", os.path.join(system32, "WindowsPowerShell", "v1.0", "powershell.exe")),
+        "bash": ("bash.exe",),
+        "wsl": ("wsl.exe", os.path.join(system32, "wsl.exe")),
+    }
+    shells: list[str] = []
+    for kind, paths in candidates.items():
+        if any(shutil.which(path) or os.path.exists(path) for path in paths):
+            shells.append(kind)
+    return shells
 
 
 class TerminalSession:
@@ -182,10 +284,28 @@ class TerminalSession:
         self.buf = ""
         self.pos = 0
         self.lock = threading.Lock()
+        self.closed = False
+        self.fallback_reason = ""
         command = self.command(kind)
-        self.backend = ConPTY(command, cols, rows) if os.environ.get("DSH_TERMINAL_BACKEND") == "conpty" else PipePTY(command, cols, rows)
+        self.backend = self._open_backend(command, cols, rows)
         self.reader = threading.Thread(target=self._read, name=f"terminal-{session_id}", daemon=True)
         self.reader.start()
+
+    def _open_backend(self, command: str | list[str], cols: int, rows: int) -> Any:
+        global LAST_FALLBACK_REASON
+        preference = backend_preference()
+        if os.name != "nt" or preference == "pipe" or isinstance(command, list):
+            return PipePTY(command, cols, rows)
+        try:
+            return ConPTY(command, cols, rows)
+        except (RuntimeError, OSError, AttributeError) as exc:
+            if preference == "conpty":
+                raise
+            reason = str(exc) or type(exc).__name__
+            LAST_FALLBACK_REASON = reason
+            self.fallback_reason = reason
+            logging.getLogger("bridge").warning("ConPTY unavailable (%s); using pipe terminal", reason)
+            return PipePTY(command, cols, rows)
 
     @staticmethod
     def command(kind: str) -> str | list[str]:
@@ -201,7 +321,9 @@ class TerminalSession:
 
     def _read(self) -> None:
         decoder = codecs.getincrementaldecoder("utf-8")("replace")
-        while self.backend.alive():
+        # Read until EOF instead of until the process exits: ConPTY flushes its
+        # final bytes (and the ClosePseudoConsole teardown) after the child exits.
+        while True:
             chunk = self.backend.read()
             if not chunk:
                 break
@@ -241,11 +363,23 @@ class TerminalSession:
         self.cols, self.rows = cols, rows
 
     def public(self) -> dict[str, Any]:
-        return {"id": self.id, "shell": self.kind, "created": self.created, "cols": self.cols, "rows": self.rows,
-                "backend": self.backend.name, "alive": self.backend.alive()}
+        result = {"id": self.id, "shell": self.kind, "created": self.created, "cols": self.cols, "rows": self.rows,
+                  "backend": self.backend.name, "alive": self.backend.alive()}
+        if self.fallback_reason:
+            result["fallbackReason"] = self.fallback_reason
+        return result
 
     def close(self) -> None:
-        self.backend.close()
+        if self.closed:
+            return
+        self.closed = True
+        try:
+            self.backend.stop()
+        finally:
+            # Let the reader drain EOF first; closing the pipe under a blocking
+            # ReadFile is a race that can lose output or deadlock.
+            self.reader.join(timeout=3)
+            self.backend.close()
 
 
 class TerminalManager:
