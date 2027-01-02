@@ -54,6 +54,9 @@ Session list · new · rename · archive · pin · search · history · retry ·
 ### 📎 Attachments and content
 Image / file attachments, meme packs, Markdown rendering (Android: headings, bold/italic, code blocks, lists, quotes, clickable links), PDF / Markdown export.
 
+### 🧊 Encrypted cold storage
+When phone storage runs low, App cache files (downloads / generated files untouched for 90 days) are encrypted on the phone with AES-256-GCM (a random data key and IV per file, data key wrapped by Android Keystore) and sent over WLAN or the tunnel; the local copy is deleted after a successful upload. Settings → Data → 加密冷存储 lists PC-side items and can retrieve/decrypt/open or delete them. The bridge only ever sees ciphertext and an index (`/api/cold/*`); photos, videos and other apps' data are never touched.
+
 ### 🖥️ Control the PC
 File browser · remote terminal (ANSI / multi-session / history / resize) · screen casting (quality / zoom / touch / shortcuts) · keyboard & mouse · clipboard · power · Wake-on-LAN · window/app management · local speech recognition (SenseVoice).
 

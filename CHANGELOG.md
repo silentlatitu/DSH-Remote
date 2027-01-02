@@ -4,6 +4,9 @@ All notable changes follow Keep a Changelog and Semantic Versioning.
 
 ## [Unreleased]
 
+### Added
+- Encrypted cold storage: Android 设置 → 数据 → 加密冷存储 encrypts App cache files (untouched for 90 days, or least-recently-used files when free space is below 1 GB) with AES-256-GCM on the phone. Each file gets a random 256-bit DEK and 96-bit IV; the DEK is wrapped by a non-exportable Android Keystore key. The bridge adds `/api/cold/put|list|get|delete` (opaque ciphertext + JSON index only; 200 MB per file and 8 GB quota by default, tunable via `DSH_COLD_MAX_FILE_MB` / `DSH_COLD_QUOTA_MB`), Range downloads and `lastAccessed` updates. Android `versionCode` 123.
+
 ## [1.2.4] - 2026-12-30
 
 ### Security

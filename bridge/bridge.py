@@ -39,6 +39,7 @@ import uuid
 
 import clipboard
 import audio
+import coldstore
 import content
 import dshapi
 import dshstream
@@ -113,6 +114,22 @@ MDNS = mdns.MdnsResponder(socket.gethostname(), PORT, "127.0.0.1", VERSION)
 TRAY = tray.TrayIcon(f"http://127.0.0.1:{PORT}/pair")
 TRANSFERS = transfers.TransferQueue(CENTRAL_TOKEN_DIR / "transfers",
                                     lambda task: notifications.transfer_notification(NOTIFICATIONS.add, task))
+
+
+def _env_megabytes(name: str, default: int) -> int:
+    try:
+        return max(1, int(os.environ.get(name, str(default)))) * 1024 * 1024
+    except ValueError:
+        return default * 1024 * 1024
+
+
+# Encrypted cold storage: the phone encrypts before upload and the bridge only
+# keeps opaque ciphertext + an index.  Limits are configurable via
+# DSH_COLD_MAX_FILE_MB (single ciphertext, default 200) and DSH_COLD_QUOTA_MB
+# (total ciphertext, default 8192).
+COLDSTORE = coldstore.ColdStore(CENTRAL_TOKEN_DIR / "cold",
+                                max_file=_env_megabytes("DSH_COLD_MAX_FILE_MB", 200),
+                                quota=_env_megabytes("DSH_COLD_QUOTA_MB", 8192))
 BACKEND_FILE = CENTRAL_TOKEN_DIR / "backend.json"
 
 
@@ -1494,6 +1511,8 @@ class Handler(BaseHTTPRequestHandler):
             pass
         except (ValueError, OverflowError) as exc:
             self.send_json({"ok": False, "error": str(exc)}, 400)
+        except coldstore.ColdStoreError as exc:
+            self.send_json({"ok": False, "error": exc.code, "message": exc.message}, exc.status)
         except FileNotFoundError:
             self.send_json({"ok": False, "error": "not_found"}, 404)
         except PermissionError as exc:
@@ -1710,6 +1729,16 @@ class Handler(BaseHTTPRequestHandler):
             self.send_json({"ok": True, "items": TRANSFERS.list()})
         elif route == "/api/transfers/file":
             self.send_file(TRANSFERS.file(self.q1("id")), filename=TRANSFERS.get(self.q1("id"))["name"])
+        elif route == "/api/cold/list":
+            stats = COLDSTORE.stats()
+            self.send_json({"ok": True, "items": COLDSTORE.list(), "files": stats["files"],
+                            "used": stats["used"], "quota": stats["quota"], "maxFile": stats["maxFile"]})
+        elif route == "/api/cold/get":
+            item = COLDSTORE.get(self.q1("id"))
+            COLDSTORE.touch(item["id"])
+            # The stored bytes are ciphertext: hand them back exactly as they
+            # were uploaded.  send_file() adds Range support for free.
+            self.send_file(COLDSTORE.blob(item["id"]), "application/octet-stream")
         elif route == "/api/terminal/list":
             self.send_json({"ok": True, "items": TERMINAL.list()})
         elif route == "/api/terminal/read":
@@ -1834,6 +1863,118 @@ class Handler(BaseHTTPRequestHandler):
             model["error"] = "; ".join(errors)
         return {"ok": True, "backend": backend, "model": model, "permission": {"catalog": permission, "current": permission_current}}
 
+    def _cold_put(self) -> None:
+        """Store one encrypted blob.
+
+        Accepts multipart/form-data (``name``/``size`` fields + a ``data``
+        file part, streamed straight to disk), a raw application/octet-stream
+        body with ``?name=&size=``, or a JSON object {name, data(base64)}.
+        """
+        content_type = self.headers.get("Content-Type", "")
+        media = content_type.split(";", 1)[0].strip().lower()
+        try:
+            length = int(self.headers.get("Content-Length", ""))
+        except ValueError:
+            self.close_connection = True
+            self.send_json({"ok": False, "error": "length_required", "message": "Content-Length is required"}, 411)
+            return
+        try:
+            if length < 0:
+                raise coldstore.ColdStoreError("invalid_size", "Content-Length must not be negative")
+            if media == "multipart/form-data":
+                self._cold_put_multipart(length, content_type)
+            elif media == "application/octet-stream":
+                self._cold_put_raw(length)
+            elif media == "application/json":
+                self._cold_put_json(length)
+            else:
+                raise coldstore.ColdStoreError("unsupported_media_type",
+                                               "Use application/json, multipart/form-data or application/octet-stream", 415)
+        except coldstore.ColdStoreError:
+            # The request body may be partly unread: never reuse this connection.
+            self.close_connection = True
+            raise
+        except (ValueError, OverflowError) as exc:
+            self.close_connection = True
+            raise coldstore.ColdStoreError("invalid_request", str(exc)[:300]) from exc
+
+    def _cold_put_response(self, item: dict[str, Any]) -> None:
+        stats = COLDSTORE.stats()
+        self.send_json({"ok": True, **item, "item": item, "used": stats["used"], "quota": stats["quota"]})
+
+    def _cold_put_json(self, length: int) -> None:
+        # base64 of max_file bytes plus a little JSON envelope room.
+        limit = ((COLDSTORE.max_file + 2) // 3) * 4 + 1024 * 1024
+        if length > limit:
+            raise coldstore.ColdStoreError("too_large", "JSON body exceeds the configured file limit", 413)
+        raw = self.rfile.read(length)
+        try:
+            payload = json.loads(raw.decode("utf-8"))
+        except (ValueError, UnicodeDecodeError) as exc:
+            raise coldstore.ColdStoreError("invalid_json", "Body is not valid JSON") from exc
+        finally:
+            del raw
+        if not isinstance(payload, dict):
+            raise coldstore.ColdStoreError("invalid_json", "JSON body must be an object")
+        data = payload.get("data")
+        if not isinstance(data, str):
+            raise coldstore.ColdStoreError("invalid_data", "data must be a base64 string")
+        try:
+            blob = base64_decode(data)
+        except (ValueError, TypeError) as exc:
+            raise coldstore.ColdStoreError("invalid_data", "data is not valid base64") from exc
+        item = COLDSTORE.put(str(payload.get("name", "")), blob, size=payload.get("size"))
+        self._cold_put_response(item)
+
+    def _cold_put_raw(self, length: int) -> None:
+        size_value = self.q1("size")
+        try:
+            size = int(size_value) if size_value else None
+        except ValueError as exc:
+            raise coldstore.ColdStoreError("invalid_size", "size must be an integer") from exc
+        item = COLDSTORE.put_stream(self.q1("name"), coldstore.BoundedReader(self.rfile, length), length, size=size)
+        self._cold_put_response(item)
+
+    def _cold_put_multipart(self, length: int, content_type: str) -> None:
+        match = re.search(r'boundary=(?:"([^"]{1,200})"|([^;\s]{1,200}))', content_type)
+        boundary = (match.group(1) or match.group(2)) if match else ""
+        if not boundary:
+            raise coldstore.ColdStoreError("invalid_multipart", "multipart boundary is missing")
+        if length < 64 or length > COLDSTORE.max_file + 1024 * 1024:
+            raise coldstore.ColdStoreError("too_large", "Multipart body exceeds the configured file limit", 413)
+        inbox = COLDSTORE.root / "incoming"
+        inbox.mkdir(parents=True, exist_ok=True)
+        body_path = inbox / f"{secrets.token_hex(8)}.multipart"
+        try:
+            remaining = length
+            with body_path.open("wb") as handle:
+                while remaining:
+                    chunk = self.rfile.read(min(coldstore.CHUNK, remaining))
+                    if not chunk:
+                        raise coldstore.ColdStoreError("incomplete_body", "Request ended before Content-Length")
+                    handle.write(chunk)
+                    remaining -= len(chunk)
+            fields, part = coldstore.parse_multipart(body_path, boundary)
+            if part is None:
+                raise coldstore.ColdStoreError("invalid_multipart", "A 'data' file part is required")
+            name = fields.get("name") or part.get("filename") or ""
+            size_value = fields.get("size", "").strip()
+            try:
+                size = int(size_value) if size_value else None
+            except ValueError as exc:
+                raise coldstore.ColdStoreError("invalid_size", "size must be an integer") from exc
+            part_length = part["end"] - part["start"]
+            with body_path.open("rb") as handle:
+                handle.seek(part["start"])
+                reader = coldstore.BoundedReader(handle, part_length)
+                item = COLDSTORE.put_stream(name, reader, part_length, size=size)
+            self._cold_put_response(item)
+        finally:
+            try:
+                body_path.unlink()
+            except OSError:
+                pass
+
     def _post_route(self, route: str) -> None:
         if route == "/api/stt":
             length = int(self.headers.get("Content-Length", "0"))
@@ -1841,7 +1982,16 @@ class Handler(BaseHTTPRequestHandler):
                 raise OverflowError("Audio exceeds 16MB")
             self.send_json({"ok": True, "text": stt(self.rfile.read(length))})
             return
+        if route == "/api/cold/put":
+            self._cold_put()
+            return
         data = self.body()
+        if route == "/api/cold/delete":
+            item = COLDSTORE.delete(str(data.get("id", "")))
+            stats = COLDSTORE.stats()
+            self.send_json({"ok": True, "id": item["id"], "deleted": True,
+                            "used": stats["used"], "quota": stats["quota"]})
+            return
         if route == "/api/pair/code":
             ttl = max(15.0, min(600.0, float(data.get("ttl", 120))))
             pairing = SECURITY.create_pairing(ttl)

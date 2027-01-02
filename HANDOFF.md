@@ -1,6 +1,6 @@
 # DSH Remote handoff
 
-Version: 1.2.4 (Android versionCode 122, HarmonyOS 300114).
+Version: 1.2.4 (Android versionCode 123, HarmonyOS 300114).
 
 ## Layout
 - `bridge/`: Python HTTP service, DSH RPC implementation, and Kimi Web backend (`kimibackend.py`).
@@ -16,6 +16,9 @@ The token and persistent RPC cache live under `%LOCALAPPDATA%\DSH-Remote`. `DSH_
 
 ## Terminal
 Windows terminal sessions default to ConPTY (a real interactive TTY, so `python` gets `isatty() == True`). If ConPTY cannot start, the session falls back to the legacy pipe backend and records `fallbackReason`. `DSH_TERMINAL_BACKEND=pipe` forces the old behavior; `DSH_TERMINAL_BACKEND=conpty` forces ConPTY and surfaces the error instead of falling back. `GET /api/terminal/shells` lists the shells the host can launch (`cmd` and `powershell`, plus `wsl`/`bash` when installed) for the Android shell picker; diagnostics exposes `capabilities.conpty` dynamically.
+
+## Encrypted cold storage
+The phone frees its own cache by encrypting files before upload: AES-256-GCM per file with a random 256-bit data key and 96-bit IV, the data key wrapped by an AES-256-GCM key that lives in the Android Keystore (alias `dsh_cold_wrap_v1`; wrapped DEK/IVs stay in the phone-only `coldIndex` preference). The bridge only stores ciphertext under `%LOCALAPPDATA%\DSH-Remote\cold` (or `DSH_DATA_DIR\cold`): `index.json` plus `blobs/<id>`; `POST /api/cold/put` takes JSON `{name,data(base64),size?}`, `multipart/form-data` (`name`/`size` + `data` part) or raw `application/octet-stream`; `GET /api/cold/list`, `GET /api/cold/get?id=` (raw ciphertext, Range supported, bumps `lastAccessed`), `POST /api/cold/delete {id}`. `DSH_COLD_MAX_FILE_MB` (default 200) and `DSH_COLD_QUOTA_MB` (default 8192) tune the limits. Android: 设置 → 数据 → 加密冷存储. Only the App's private cache dir is eligible; files untouched for 90 days are cold, and below 1 GB free the least-recently-used cache files are evicted until 1 GB is projected free. Clearing App data or uninstalling the App destroys the Keystore key, making the PC copies undecryptable by design. There is no server-side decrypt endpoint.
 
 ## Release sequence
 Run tests, increment all version fields, build and verify the APK, update SHA-256 records, create the public ZIP, then verify local and uploaded digests. Publish a new patch release for rollback instead of mutating tags or deleting old releases. `harmony-release.yml` builds and uploads the unsigned HAP on a self-hosted runner labeled `dsh-harmony`; `harmony/build.ps1` automatically discovers the DevEco SDK and performs a clean build.

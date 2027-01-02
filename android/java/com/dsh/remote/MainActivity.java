@@ -161,6 +161,7 @@ public final class MainActivity extends Activity {
     private int terminalPollToken;
     volatile int screenMonitor = -1, screenQuality = 92, screenDelay = 33;
     private String voiceSessionId = "";
+    private ColdStore coldStore;
 
     interface Task<T> { T run() throws Exception; }
     interface Callback<T> { void accept(T value); }
@@ -183,6 +184,8 @@ public final class MainActivity extends Activity {
         handlePairIntent(getIntent());
         showSessions();
         startConnectionMonitor();
+        coldStore = new ColdStore(this);
+        coldStore.maybePromptOnStart();
         // Phone control is opt-in: only poll the bridge when the user enabled
         // the "手机控制轮询" switch in Settings.
         if (prefs.getBoolean("phoneControl", false)) PhoneControlPoller.start(this);
@@ -282,6 +285,12 @@ public final class MainActivity extends Activity {
     void setCasting(int monitor, int quality, int delay) { screenMonitor = monitor; screenQuality = quality; screenDelay = delay; toast("投屏设置已保存"); }
     void toggleFeatureLanguage() { boolean english = !prefs.getBoolean("english", false); prefs.edit().putBoolean("english", english).apply(); recreate(); }
     void setTotpSecret(String secret) { prefs.edit().putString("totpSecret", secret).apply(); }
+    // Encrypted cold storage (ColdStore.java) reuses the normal LAN -> tunnel
+    // resolution and the same authenticated HTTP helpers as the rest of the App.
+    String coldBase() { return serverBase; }
+    String coldResolveEndpoint(String failedBase) { return resolveEndpoint(failedBase); }
+    byte[] coldGetBytes(String path) throws IOException { return httpGetBytes(path); }
+    String coldPostJson(String path, JSONObject json, int readMs) throws IOException { return httpPostTimeout(path, json, readMs); }
     private void confirm(String title, String message, Runnable yes) {
         new AlertDialog.Builder(this).setTitle(title).setMessage(message).setNegativeButton("取消", null)
             .setPositiveButton("确定", (d, w) -> yes.run()).show();
@@ -895,7 +904,7 @@ public final class MainActivity extends Activity {
         addSection(page, "娱乐", new String[][]{{"音乐 / 购物 / 游戏 / 插件", "fun"}});
         addSection(page, "会话", new String[][]{{"会话统计", "stats"}, {"生成的文件", "generated"}, {"会话轨迹", "trajectory"}, {"显示已归档会话", "archived"}});
         addSection(page, "应用", new String[][]{{"DeepSeek 免费版", "deepseek"}, {"语言", "language"}, {"文件打开方式", "fileRules"}});
-        addSection(page, "账号", new String[][]{{"账号管理", "account"}}); addSection(page, "数据", new String[][]{{"数据管理", "data"}});
+        addSection(page, "账号", new String[][]{{"账号管理", "account"}}); addSection(page, "数据", new String[][]{{"数据管理", "data"}, {"加密冷存储", "cold"}});
         addSection(page, "关于", new String[][]{{"检查更新", "update"}, {"服务协议", "agreement"}, {"帮助与反馈", "help"}});
         page.addView(tv("DSH Remote " + appVersionLabel(), 12, MUTED));
     }
@@ -916,6 +925,10 @@ public final class MainActivity extends Activity {
         else if (key.equals("deepseek")) openDeepSeek(); else if (key.equals("language")) showLanguageDialog(); else if (key.equals("fileRules")) showFileRulesMenu();
         else if (key.equals("account")) showAccountDialog(); else if (key.equals("data")) showDataDialog(); else if (key.equals("update")) checkUpdate(true);
         else if (key.equals("agreement")) showAgreementDialog(); else if (key.equals("help")) showHelpDialog();
+        else if (key.equals("cold")) openColdStore();
+    }
+    void openColdStore() {
+        if (currentPage != 3) pushNav(); currentPage = 15; coldStore.open(pageBody(page("冷存储")));
     }
     private void showThemePicker() { choices("界面风格", new String[]{"浅色", "深色"}, which -> { themeDark = which == 1; applyThemeColors(); savePrefs(); recreate(); }); }
     private void showAccentPicker() { choices("主题色", new String[]{"蓝", "绿", "紫", "橙", "红", "粉", "青"}, which -> { accent = which; applyThemeColors(); savePrefs(); recreate(); }); }
@@ -1141,9 +1154,18 @@ public final class MainActivity extends Activity {
     }
     private void downloadAndOpen(String root, String path) {
         async(() -> { byte[] bytes = httpGetBytes("/api/files/raw?root=" + enc(root) + "&path=" + enc(path)); File out = new File(getCacheDir(), pathDisplayName(path)); try (FileOutputStream stream = new FileOutputStream(out)) { stream.write(bytes); } return out; }, file -> {
-            Uri uri = Uri.parse("content://com.dsh.remote.fileprovider/" + file.getName()); Intent view = new Intent(Intent.ACTION_VIEW); view.setDataAndType(uri, MimeTypeMap.getSingleton().getMimeTypeFromExtension(MimeTypeMap.getFileExtensionFromUrl(file.getName()))); view.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
-            try { startActivity(Intent.createChooser(view, "打开文件")); } catch (Exception e) { toast("没有可打开此文件的应用"); }
+            openColdFile(file);
         });
+    }
+    /** Open a restored cache file through the App's FileProvider (also used after cold retrieval). */
+    void openColdFile(File file) {
+        String relative = file.getName();
+        try {
+            String base = getCacheDir().getCanonicalPath(); String full = file.getCanonicalPath();
+            if (full.startsWith(base + File.separator)) relative = full.substring(base.length() + 1).replace('\\', '/');
+        } catch (Exception ignored) { }
+        Uri uri = Uri.parse("content://com.dsh.remote.fileprovider/" + Uri.encode(relative, "/")); Intent view = new Intent(Intent.ACTION_VIEW); view.setDataAndType(uri, MimeTypeMap.getSingleton().getMimeTypeFromExtension(MimeTypeMap.getFileExtensionFromUrl(file.getName()))); view.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+        try { startActivity(Intent.createChooser(view, "打开文件")); } catch (Exception e) { toast("没有可打开此文件的应用"); }
     }
 
     private void openRemoteControl() {
@@ -1625,6 +1647,6 @@ public final class MainActivity extends Activity {
     @Override protected void onDestroy() {
         destroyed = true; chatOpen = false; screenRunning = false; terminalOpen = false; closeStream(); if (recording) recording = false;
         try { new Thread(() -> { try { httpPost("/api/client/exit", new JSONObject()); } catch (Exception ignored) { } }).start(); } catch (Exception ignored) { }
-        PhoneControlPoller.stop(); FeatureCenter.detach(); netPool.shutdownNow(); imgPool.shutdownNow(); ui.removeCallbacksAndMessages(null); super.onDestroy();
+        PhoneControlPoller.stop(); FeatureCenter.detach(); if (coldStore != null) coldStore.close(); netPool.shutdownNow(); imgPool.shutdownNow(); ui.removeCallbacksAndMessages(null); super.onDestroy();
     }
 }

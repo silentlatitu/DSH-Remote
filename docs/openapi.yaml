@@ -390,6 +390,47 @@ paths:
           content:
             application/json: { schema: { type: object, additionalProperties: true } }
             text/plain: { schema: { type: string } }
+  /api/cold/list:
+    get:
+      description: List encrypted cold items. The bridge stores only opaque ciphertext from the phone; items carry id, name, size, added, lastAccessed, cipherSize and sha256, plus files/used/quota/maxFile totals.
+      responses: { '200': { $ref: '#/components/responses/Json' } }
+  /api/cold/put:
+    post:
+      description: "Store one ciphertext blob (AES-256-GCM is done on the phone; no key or plaintext ever reaches the bridge). JSON {name,data(base64),size?}, multipart/form-data (name/size fields plus a data file part, streamed to disk) or raw application/octet-stream with ?name=&size=. Limits: DSH_COLD_MAX_FILE_MB (default 200 per file) and DSH_COLD_QUOTA_MB (default 8192 total)."
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [name, data]
+              properties:
+                name: { type: string }
+                data: { type: string, contentEncoding: base64 }
+                size: { type: integer, description: client-declared plaintext length }
+          multipart/form-data:
+            schema:
+              type: object
+              properties:
+                name: { type: string }
+                size: { type: integer }
+                data: { type: string, format: binary }
+          application/octet-stream:
+            schema: { type: string, format: binary }
+      responses: { '200': { $ref: '#/components/responses/Json' }, '413': { $ref: '#/components/responses/Error' }, default: { $ref: '#/components/responses/Error' } }
+  /api/cold/get:
+    get:
+      description: Return the stored ciphertext byte-for-byte (Range supported) and bump lastAccessed.
+      parameters: [{ name: id, in: query, required: true, schema: { type: string, pattern: '^[0-9a-f]{32}$' } }]
+      responses:
+        '200': { description: Ciphertext, content: { application/octet-stream: { schema: { type: string, format: binary } } } }
+        '206': { description: Partial ciphertext }
+        '404': { $ref: '#/components/responses/Error' }
+  /api/cold/delete:
+    post:
+      description: Delete a cold item and its ciphertext blob.
+      requestBody: { required: true, content: { application/json: { schema: { type: object, required: [id], properties: { id: { type: string } } } } } }
+      responses: { '200': { $ref: '#/components/responses/Json' }, '404': { $ref: '#/components/responses/Error' } }
   /pair:
     get:
       security: []
