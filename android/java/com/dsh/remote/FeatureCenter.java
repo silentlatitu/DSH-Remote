@@ -230,8 +230,8 @@ final class FeatureCenter {
         }));
         String[] quality = {"30", "60", "92"};
         button("清晰度 / 码率", v -> new AlertDialog.Builder(activity).setItems(quality, (dialog, which) -> activity.setCasting(activity.screenMonitor, Integer.parseInt(quality[which]), activity.screenDelay)).show());
-        String[] fps = {"2 fps", "4 fps", "8 fps"};
-        button("帧率", v -> new AlertDialog.Builder(activity).setItems(fps, (dialog, which) -> activity.setCasting(activity.screenMonitor, activity.screenQuality, new int[]{500, 250, 125}[which])).show());
+        String[] fps = {"15 fps", "30 fps（默认）", "60 fps"};
+        button("帧率", v -> new AlertDialog.Builder(activity).setItems(fps, (dialog, which) -> activity.setCasting(activity.screenMonitor, activity.screenQuality, new int[]{67, 33, 17}[which])).show());
         button("Ctrl+Alt+Delete 以外的常用快捷键", v -> call(() -> post("/api/keyboard", json("action", "shortcut", "keys", new JSONArray().put("CTRL").put("SHIFT").put("ESC"))), value -> toast("已发送 Ctrl+Shift+Esc")));
         EditText paste = input("剪贴板粘贴文本");
         button("写入并 Ctrl+V", v -> call(() -> post("/api/keyboard", json("action", "paste", "text", paste.getText().toString())), value -> toast("已粘贴")));

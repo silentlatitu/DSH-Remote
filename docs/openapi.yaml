@@ -358,9 +358,11 @@ paths:
       responses: { '200': { $ref: '#/components/responses/Json' }, default: { $ref: '#/components/responses/Error' } }
   /api/mouse:
     post:
+      description: "Mouse control. action=move accepts absolute x,y or relative dx,dy (touchpad); also click (button, count), leftdown/leftup/rightdown/rightup/middledown/middleup, wheel (dy) and drag (points)."
       responses: { '200': { $ref: '#/components/responses/Json' }, default: { $ref: '#/components/responses/Error' } }
   /api/keyboard:
     post:
+      description: "Keyboard control. action=type (text), key (named key in text), shortcut (keys array) or paste (text)."
       responses: { '200': { $ref: '#/components/responses/Json' }, default: { $ref: '#/components/responses/Error' } }
   /api/wol:
     post:

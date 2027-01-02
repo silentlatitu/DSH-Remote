@@ -519,6 +519,26 @@ class KeyboardTests(unittest.TestCase):
         self.assertEqual(windll.user32.SetCursorPos.call_count, 2)
         self.assertEqual(windll.user32.mouse_event.call_count, 2)
 
+    def test_mouse_relative_move(self) -> None:
+        def cursor_at(pointer):
+            pointer._obj.x = 100
+            pointer._obj.y = 200
+            return 1
+        with mock.patch.object(bridge.os, "name", "nt"), mock.patch.object(bridge.ctypes, "windll", create=True) as windll:
+            windll.user32.GetCursorPos.side_effect = cursor_at
+            bridge.mouse_action({"action": "move", "dx": 15, "dy": -8})
+            bridge.mouse_action({"action": "move", "dx": -5})
+        self.assertEqual(windll.user32.GetCursorPos.call_count, 2)
+        self.assertEqual([call.args for call in windll.user32.SetCursorPos.call_args_list], [(115, 192), (95, 200)])
+        windll.user32.mouse_event.assert_not_called()
+
+    def test_extended_shortcut_keys(self) -> None:
+        with mock.patch.object(bridge.os, "name", "nt"), mock.patch.object(bridge.ctypes, "windll", create=True) as windll:
+            bridge.keyboard_action({"action": "shortcut", "keys": ["CTRL", "INSERT", "PAGEDOWN", "VOLUMEUP", "F12"]})
+        self.assertEqual(windll.user32.keybd_event.call_count, 10)
+        self.assertEqual([call.args[0] for call in windll.user32.keybd_event.call_args_list],
+                         [0x11, 0x2D, 0x22, 0xAF, 0x7B, 0x7B, 0xAF, 0x22, 0x2D, 0x11])
+
 
 class CameraProviderTests(unittest.TestCase):
     def test_camera_output_supports_create_write_and_truncate(self) -> None:
@@ -537,7 +557,7 @@ class ReleaseTests(unittest.TestCase):
         harmony = (root / "harmony" / "AppScope" / "app.json5").read_text(encoding="utf-8")
         cargo = (root / "rust" / "Cargo.toml").read_text(encoding="utf-8")
         self.assertIn(f'versionName="{version}"', manifest)
-        self.assertIn('versionCode="119"', manifest)
+        self.assertIn('versionCode="120"', manifest)
         self.assertIn(f"versionName: '{version}'", harmony)
         self.assertIn("versionCode: 300114", harmony)
         self.assertIn(f'version = "{version}"', cargo)

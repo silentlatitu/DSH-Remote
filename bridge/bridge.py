@@ -561,6 +561,15 @@ def mouse_action(data: dict[str, Any]) -> None:
     user32 = ctypes.windll.user32
     if "x" in data and "y" in data:
         user32.SetCursorPos(int(data["x"]), int(data["y"]))
+    if "dx" in data or "dy" in data:
+        # Relative pointer movement for a phone touchpad: read the current
+        # cursor position first, then add the requested delta.
+        point = wintypes.POINT()
+        if not user32.GetCursorPos(ctypes.byref(point)):
+            raise RuntimeError("GetCursorPos failed")
+        dx = int(data.get("dx", 0) or 0)
+        dy = int(data.get("dy", 0) or 0)
+        user32.SetCursorPos(point.x + dx, point.y + dy)
     events = {"leftdown": 0x0002, "leftup": 0x0004, "rightdown": 0x0008, "rightup": 0x0010,
               "middledown": 0x0020, "middleup": 0x0040}
     if action == "drag":
@@ -606,6 +615,10 @@ def keyboard_action(data: dict[str, Any]) -> None:
         codes = {"CTRL": 0x11, "SHIFT": 0x10, "ALT": 0x12, "WIN": 0x5B, "ENTER": 0x0D,
                  "ESC": 0x1B, "TAB": 0x09, "BACKSPACE": 0x08, "DELETE": 0x2E, "UP": 0x26,
                  "DOWN": 0x28, "LEFT": 0x25, "RIGHT": 0x27, "HOME": 0x24, "END": 0x23,
+                 "INSERT": 0x2D, "PAGEUP": 0x21, "PAGEDOWN": 0x22, "CAPSLOCK": 0x14,
+                 "NUMLOCK": 0x90, "SCROLLLOCK": 0x91, "PRINTSCREEN": 0x2C, "PAUSE": 0x13,
+                 "MENU": 0x5D, "APPS": 0x5D, "VOLUMEMUTE": 0xAD, "VOLUMEDOWN": 0xAE,
+                 "VOLUMEUP": 0xAF, "SPACE": 0x20,
                  **{f"F{number}": 0x70 + number - 1 for number in range(1, 13)}}
         resolved = [codes.get(key, user32.VkKeyScanW(ord(key)) & 0xFF if len(key) == 1 else 0) for key in keys]
         if not resolved or any(not code for code in resolved):
