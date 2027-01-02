@@ -48,6 +48,7 @@ import android.view.Gravity;
 import android.view.MotionEvent;
 import android.view.View;
 import android.view.ViewGroup;
+import android.view.ViewConfiguration;
 import android.view.Window;
 import android.view.WindowManager;
 import android.webkit.MimeTypeMap;
@@ -1161,34 +1162,87 @@ public final class MainActivity extends Activity {
     private int screenX, screenY, screenWidth = 1920, screenHeight = 1080;
     private final Set<String> screenMods = new LinkedHashSet<>();
     private final Map<String, List<TextView>> screenModButtons = new HashMap<>();
+    private final List<Button> screenKbTabs = new ArrayList<>();
+    private final List<View> screenKbPages = new ArrayList<>();
     private TextView screenModStatus;
     private final Object screenMouseLock = new Object();
     private final ExecutorService screenMousePool = Executors.newSingleThreadExecutor();
     private int screenMouseDx, screenMouseDy;
     private boolean screenMousePumping;
     private static final float SCREEN_MOUSE_SENSITIVITY = 1.6f;
+    private static final int SCREEN_WHEEL_STEP_DP = 30, SCREEN_WHEEL_DELTA = 120;
     private static final Set<String> SCREEN_KEY_ACTION_NAMES = new HashSet<>(Arrays.asList("ENTER", "ESC", "TAB", "BACKSPACE", "DELETE", "UP", "DOWN", "LEFT", "RIGHT", "HOME", "END"));
-    // 107-key Windows layout. "label:weight" = width in key units; "gap:N" = empty space.
-    private static final String[][] SCREEN_KEY_ROWS = {
-        {"Esc", "gap:0.25", "F1", "F2", "F3", "F4", "gap:0.25", "F5", "F6", "F7", "F8", "gap:0.25", "F9", "F10", "F11", "F12", "gap:1.6", "PrtSc", "ScrLk", "Pause", "gap:0.35", "Mute:1.33", "Vol-:1.33", "Vol+:1.34"},
-        {"`", "1", "2", "3", "4", "5", "6", "7", "8", "9", "0", "-", "=", "Backspace:2", "gap:0.35", "Ins", "Home", "PgUp", "gap:0.35", "NumLk", "/", "*", "-"},
-        {"Tab:1.5", "Q", "W", "E", "R", "T", "Y", "U", "I", "O", "P", "[", "]", "\\:1.5", "gap:0.35", "Del", "End", "PgDn", "gap:0.35", "7", "8", "9", "+"},
-        {"Caps:1.75", "A", "S", "D", "F", "G", "H", "J", "K", "L", ";", "'", "Enter:2.25", "gap:3.7", "4", "5", "6", "gap:1"},
-        {"Shift:2.25", "Z", "X", "C", "V", "B", "N", "M", ",", ".", "/", "Shift:2.75", "gap:0.35", "gap:1", "↑", "gap:1", "gap:0.35", "1", "2", "3", "Enter"},
-        {"Ctrl:1.25", "Win:1.25", "Alt:1.25", "Space:6.25", "Alt:1.25", "Win:1.25", "Menu:1.25", "Ctrl:1.25", "gap:0.35", "←", "↓", "→", "gap:0.35", "0:2", ".", "gap:1"}
+    // Paged 107-key Windows keyboard (4 pages). Every key is a >= 48dp touch target:
+    // 5 columns on a 360dp phone give ~64dp wide, 50dp tall keys (6 columns ~53dp, 4 columns ~81dp).
+    // "label weight" (space separated) widens a key inside its row.
+    private static final String[] SCREEN_KEYBOARD_TABS = {"字母", "符号", "功能", "小键盘"};
+    private static final String[][][] SCREEN_KEYBOARD_PAGES = {
+        {   // 字母：QWERTY 折成每行 5 键
+            {"Q", "W", "E", "R", "T"},
+            {"Y", "U", "I", "O", "P"},
+            {"A", "S", "D", "F", "G"},
+            {"H", "J", "K", "L", ";"},
+            {"Z", "X", "C", "V", "B"},
+            {"N", "M", ",", ".", "/"},
+            {"Shift", "Ctrl", "Alt", "Win"},
+            {"Space 3", "Backspace", "Enter"}
+        },
+        {   // 符号 / 数字
+            {"1", "2", "3", "4", "5", "6"},
+            {"7", "8", "9", "0", "-", "="},
+            {"`", "~", "!", "@", "#", "$"},
+            {"%", "^", "&", "*", "(", ")"},
+            {"_", "+", "[", "]", "{", "}"},
+            {"\\", "|", ";", ":", "'", "\""},
+            {",", ".", "<", ">", "?", "/"},
+            {"Space 3", "Backspace 1.5", "Enter 1.5"}
+        },
+        {   // F1-F12 + 导航 / 编辑键
+            {"Esc", "F1", "F2", "F3", "F4"},
+            {"F5", "F6", "F7", "F8", "F9"},
+            {"F10", "F11", "F12", "PrtSc", "ScrLk"},
+            {"Pause", "Ins", "Home", "PgUp", "Del"},
+            {"End", "PgDn", "Mute", "Vol-", "Vol+"},
+            {"←", "↑", "↓", "→", "Menu"},
+            {"Tab", "Caps", "Backspace", "Enter", "Space"}
+        },
+        {   // 数字小键盘
+            {"NumLk", "/", "*", "-"},
+            {"7", "8", "9", "+"},
+            {"4", "5", "6", "Backspace"},
+            {"1", "2", "3", "Enter"},
+            {"0 2", ".", "Space"}
+        }
     };
     private void openScreen() {
-        pushNav(); currentPage = 10; LinearLayout page = pageBody(page("投屏")); ZoomImageView image = new ZoomImageView(this); image.setBackgroundColor(Color.BLACK); page.addView(image, new LinearLayout.LayoutParams(-1, dp(420)));
+        pushNav(); currentPage = 10; ScrollView screenScroll = page("投屏"); LinearLayout page = pageBody(screenScroll); ZoomImageView image = new ZoomImageView(this); image.setBackgroundColor(Color.BLACK); page.addView(image, new LinearLayout.LayoutParams(-1, dp(420)));
         TextView zoomLevel = tv("100%", 10, MUTED); zoomLevel.setGravity(Gravity.CENTER); zoomLevel.setSingleLine(true); zoomLevel.setPadding(0, 0, 0, 0); image.setOnZoomChangeListener(zoom -> { screenZoom = zoom; zoomLevel.setText(Math.round(zoom * 100) + "%"); });
         LinearLayout zoomControls = new LinearLayout(this); zoomControls.addView(button("放大", v -> image.zoomBy(1.5f))); zoomControls.addView(button("缩小", v -> image.zoomBy(1f / 1.5f))); zoomControls.addView(button("还原", v -> image.resetZoom())); zoomControls.addView(zoomLevel, new LinearLayout.LayoutParams(0, -1, 1)); page.addView(zoomControls);
         page.addView(tv("双指缩放，放大后拖动；双击放大或还原。轻点画面可远程点击。", 12, MUTED));
-        screenMods.clear(); screenModButtons.clear(); screenModStatus = null;
+        screenMods.clear(); screenModButtons.clear(); screenKbTabs.clear(); screenKbPages.clear(); screenModStatus = null;
         synchronized (screenMouseLock) { screenMouseDx = 0; screenMouseDy = 0; }
-        final Button keyMouseToggle = button("⌨️ 键鼠", null); keyMouseToggle.setContentDescription("展开键鼠面板");
-        final LinearLayout keyMousePanel = vertical(); keyMousePanel.setVisibility(View.GONE);
-        page.addView(keyMouseToggle); page.addView(keyMousePanel);
-        keyMouseToggle.setOnClickListener(v -> { if (keyMousePanel.getVisibility() == View.VISIBLE) return; keyMouseToggle.setVisibility(View.GONE); keyMousePanel.setVisibility(View.VISIBLE); });
-        buildScreenInputPanel(keyMousePanel, () -> { clearScreenModifiers(); keyMousePanel.setVisibility(View.GONE); keyMouseToggle.setVisibility(View.VISIBLE); });
+        final Button keyboardSwitch = screenTabButton("键盘"), mouseSwitch = screenTabButton("鼠标");
+        keyboardSwitch.setContentDescription("展开或收起键盘面板"); mouseSwitch.setContentDescription("展开或收起鼠标触控板");
+        final LinearLayout keyboardPanel = vertical(); keyboardPanel.setVisibility(View.GONE);
+        final LinearLayout mousePanel = vertical(); mousePanel.setVisibility(View.GONE);
+        LinearLayout screenSwitches = new LinearLayout(this); screenSwitches.addView(keyboardSwitch, screenButtonParams()); screenSwitches.addView(mouseSwitch, screenButtonParams());
+        page.addView(screenSwitches); page.addView(keyboardPanel); page.addView(mousePanel);
+        keyboardSwitch.setOnClickListener(v -> {
+            boolean show = keyboardPanel.getVisibility() != View.VISIBLE;
+            keyboardPanel.setVisibility(show ? View.VISIBLE : View.GONE);
+            if (show) mousePanel.setVisibility(View.GONE); else clearScreenModifiers();
+            styleScreenTab(keyboardSwitch, show); styleScreenTab(mouseSwitch, false);
+            if (show) screenScroll.post(() -> screenScroll.smoothScrollTo(0, Math.max(0, screenSwitches.getTop() - dp(6))));
+        });
+        mouseSwitch.setOnClickListener(v -> {
+            boolean show = mousePanel.getVisibility() != View.VISIBLE;
+            mousePanel.setVisibility(show ? View.VISIBLE : View.GONE);
+            if (show) { keyboardPanel.setVisibility(View.GONE); clearScreenModifiers(); }
+            styleScreenTab(mouseSwitch, show); styleScreenTab(keyboardSwitch, false);
+            if (show) screenScroll.post(() -> screenScroll.smoothScrollTo(0, Math.max(0, screenSwitches.getTop() - dp(6))));
+        });
+        buildScreenKeyboardPanel(keyboardPanel);
+        buildScreenMousePanel(mousePanel);
         screenRunning = true; image.setOnImageClickListener((normalizedX, normalizedY) -> {
             int x = screenX + (int)(normalizedX * screenWidth), y = screenY + (int)(normalizedY * screenHeight);
             postSimple("/api/mouse", json("action", "click", "x", x, "y", y, "button", "left"), () -> { }); });
@@ -1216,62 +1270,51 @@ public final class MainActivity extends Activity {
             long waitNanos = nextFrame - now; if (waitNanos > 0) Thread.sleep(waitNanos / 1_000_000L, (int)(waitNanos % 1_000_000L));
         } catch (Exception e) { try { Thread.sleep(1500); nextFrame = System.nanoTime(); } catch (InterruptedException ignored) { return; } } } });
     }
-    private void buildScreenInputPanel(LinearLayout panel, Runnable close) {
-        LinearLayout head = new LinearLayout(this); head.setGravity(Gravity.CENTER_VERTICAL);
-        TextView title = tv("模拟键鼠", 15, INK); title.setLayoutParams(new LinearLayout.LayoutParams(0, -2, 1)); head.addView(title);
-        head.addView(button("关闭", v -> close.run())); panel.addView(head);
+    private Button screenTabButton(String label) { Button b = button(label, null); b.setMinHeight(dp(48)); styleScreenTab(b, false); return b; }
+    private LinearLayout.LayoutParams screenButtonParams() { LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, dp(48), 1); lp.setMargins(dp(2), dp(2), dp(2), dp(2)); return lp; }
+    private void styleScreenTab(Button b, boolean active) { b.setTextColor(active ? Color.WHITE : BLUE); b.setBackground(active ? round(BLUE, 12) : roundStroke(CARD, 12, LINE)); }
+    private void buildScreenKeyboardPanel(LinearLayout panel) {
+        panel.addView(tv("模拟键盘（107 键 · 分页大按键）", 14, INK));
         screenModStatus = tv("", 12, MUTED); panel.addView(screenModStatus); updateScreenModStatus();
-        panel.addView(tv("模拟键盘 · 107 键全尺寸布局：左右滑动可看到功能键、方向键和数字小键盘。点 Ctrl / Shift / Alt / Win 会锁存修饰键（高亮），再点一次取消；锁存后按其它键会作为组合键发送。", 12, MUTED));
         panel.addView(buildScreenKeyboard());
+        panel.addView(tv("每页按键 ≥ 48dp。点 Ctrl / Shift / Alt / Win 会锁存修饰键（高亮），再点取消；锁存后按其它键会作为组合键发送。", 12, MUTED));
         EditText keys = input("键盘文本", ""); panel.addView(keys);
         panel.addView(button("发送键盘输入", v -> postSimple("/api/keyboard", json("action", "type", "text", keys.getText().toString()), () -> keys.setText(""))));
-        panel.addView(tv("模拟鼠标 · 触摸板：在下方区域滑动可相对移动鼠标指针（灵敏度 1.6×），点画面仍是坐标点击。", 12, MUTED));
-        final float[] pad = new float[4];
-        TextView touchpad = tv("触摸板\n在此滑动移动鼠标指针", 12, MUTED); touchpad.setGravity(Gravity.CENTER); touchpad.setBackground(roundStroke(CARD, 12, LINE)); touchpad.setLayoutParams(new LinearLayout.LayoutParams(-1, dp(150))); panel.addView(touchpad);
-        touchpad.setOnTouchListener((v, ev) -> {
-            int action = ev.getActionMasked();
-            if (action == MotionEvent.ACTION_DOWN) { pad[0] = ev.getX(); pad[1] = ev.getY(); pad[2] = 0f; pad[3] = 0f; v.getParent().requestDisallowInterceptTouchEvent(true); return true; }
-            if (action == MotionEvent.ACTION_MOVE) {
-                float fx = (ev.getX() - pad[0]) * SCREEN_MOUSE_SENSITIVITY + pad[2], fy = (ev.getY() - pad[1]) * SCREEN_MOUSE_SENSITIVITY + pad[3];
-                int dx = Math.round(fx), dy = Math.round(fy); pad[2] = fx - dx; pad[3] = fy - dy; pad[0] = ev.getX(); pad[1] = ev.getY();
-                if (dx != 0 || dy != 0) queueScreenMouseMove(dx, dy);
-                return true;
-            }
-            if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) { v.getParent().requestDisallowInterceptTouchEvent(false); return true; }
-            return true;
-        });
-        LinearLayout mouseClicks = new LinearLayout(this);
-        mouseClicks.addView(button("左键", v -> postSimple("/api/mouse", json("action", "click", "button", "left"), () -> { })), mouseButtonParams());
-        mouseClicks.addView(button("右键", v -> postSimple("/api/mouse", json("action", "click", "button", "right"), () -> { })), mouseButtonParams());
-        mouseClicks.addView(button("中键", v -> postSimple("/api/mouse", json("action", "click", "button", "middle"), () -> { })), mouseButtonParams());
-        panel.addView(mouseClicks);
-        LinearLayout mouseMore = new LinearLayout(this);
-        mouseMore.addView(button("滚轮↑", v -> postSimple("/api/mouse", json("action", "wheel", "dy", 1), () -> { })), mouseButtonParams());
-        mouseMore.addView(button("滚轮↓", v -> postSimple("/api/mouse", json("action", "wheel", "dy", -1), () -> { })), mouseButtonParams());
-        mouseMore.addView(button("按住左键", v -> postSimple("/api/mouse", json("action", "leftdown"), () -> { })), mouseButtonParams());
-        mouseMore.addView(button("松开左键", v -> postSimple("/api/mouse", json("action", "leftup"), () -> { })), mouseButtonParams());
-        panel.addView(mouseMore);
     }
-    private LinearLayout.LayoutParams mouseButtonParams() { LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, -2, 1); lp.setMargins(dp(2), dp(2), dp(2), dp(2)); return lp; }
-    private HorizontalScrollView buildScreenKeyboard() {
-        int unit = dp(30), keyHeight = dp(32); LinearLayout board = vertical();
-        for (String[] row : SCREEN_KEY_ROWS) {
-            LinearLayout line = new LinearLayout(this);
-            for (String spec : row) {
-                int split = spec.indexOf(':'); String label = split < 0 ? spec : spec.substring(0, split); float weight = split < 0 ? 1f : Float.parseFloat(spec.substring(split + 1));
-                LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, keyHeight, weight);
-                if (label.equals("gap")) { line.addView(new View(this), lp); continue; }
-                lp.setMargins(dp(1), dp(1), dp(1), dp(1)); line.addView(buildScreenKey(label), lp);
+    private LinearLayout buildScreenKeyboard() {
+        screenKbTabs.clear(); screenKbPages.clear(); LinearLayout root = vertical();
+        LinearLayout tabs = new LinearLayout(this); tabs.setGravity(Gravity.CENTER_VERTICAL);
+        for (int i = 0; i < SCREEN_KEYBOARD_TABS.length; i++) { final int index = i; Button tab = screenTabButton(SCREEN_KEYBOARD_TABS[i]); tab.setContentDescription(SCREEN_KEYBOARD_TABS[i] + "键盘页"); tab.setOnClickListener(v -> showScreenKeyboardPage(index)); tabs.addView(tab, screenButtonParams()); screenKbTabs.add(tab); }
+        root.addView(tabs);
+        for (String[][] rows : SCREEN_KEYBOARD_PAGES) {
+            LinearLayout page = vertical(); page.setVisibility(View.GONE);
+            for (String[] row : rows) {
+                LinearLayout line = new LinearLayout(this);
+                for (String spec : row) {
+                    int split = spec.lastIndexOf(' '); String label = split < 0 ? spec : spec.substring(0, split); float weight = split < 0 ? 1f : Float.parseFloat(spec.substring(split + 1));
+                    LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, dp(50), weight); lp.setMargins(dp(1), dp(1), dp(1), dp(1));
+                    line.addView(buildScreenKey(label), lp);
+                }
+                page.addView(line);
             }
-            board.addView(line);
+            root.addView(page); screenKbPages.add(page);
         }
-        board.setLayoutParams(new FrameLayout.LayoutParams(Math.round(unit * 22.7f), -2));
-        HorizontalScrollView scroll = new HorizontalScrollView(this); scroll.setHorizontalScrollBarEnabled(true); scroll.addView(board); return scroll;
+        showScreenKeyboardPage(0); return root;
+    }
+    private void showScreenKeyboardPage(int index) {
+        for (int i = 0; i < screenKbPages.size(); i++) { screenKbPages.get(i).setVisibility(i == index ? View.VISIBLE : View.GONE); styleScreenTab(screenKbTabs.get(i), i == index); }
+    }
+    private void buildScreenMousePanel(LinearLayout panel) {
+        panel.addView(tv("模拟鼠标（触摸板）", 14, INK));
+        panel.addView(tv("单指滑动：移动指针　·　单指轻点：左键\n双指轻点：右键　·　双指上下滑：滚轮（上滑向上，下滑向下）\n灵敏度 1.6×；画面上的轻点仍是坐标点击。", 12, MUTED));
+        TextView pad = tv("触摸板\n单指滑动移动指针\n单指轻点左键 · 双指轻点右键 · 双指上下滑滚轮", 13, MUTED);
+        pad.setGravity(Gravity.CENTER); pad.setBackground(roundStroke(CARD, 14, LINE)); pad.setLayoutParams(new LinearLayout.LayoutParams(-1, dp(300))); pad.setContentDescription("模拟鼠标触摸板");
+        pad.setOnTouchListener(new ScreenTouchpad()); panel.addView(pad);
     }
     private TextView buildScreenKey(String label) {
-        final TextView key = new TextView(this); key.setText(label); key.setTextSize(android.util.TypedValue.COMPLEX_UNIT_SP, label.length() > 2 ? 8.5f : 10.5f);
+        final TextView key = new TextView(this); key.setText(label); key.setTextSize(android.util.TypedValue.COMPLEX_UNIT_SP, label.length() == 1 ? 16f : label.length() <= 2 ? 14f : label.length() <= 4 ? 12f : 11f);
         key.setTextColor(INK); key.setGravity(Gravity.CENTER); key.setSingleLine(true); key.setIncludeFontPadding(false); key.setPadding(0, 0, 0, 0);
-        key.setBackground(roundStroke(CARD, 4, LINE)); key.setContentDescription(label);
+        key.setBackground(roundStroke(CARD, 6, LINE)); key.setContentDescription(label);
         if ("Ctrl".equals(label) || "Shift".equals(label) || "Alt".equals(label) || "Win".equals(label)) {
             List<TextView> buttons = screenModButtons.get(label); if (buttons == null) { buttons = new ArrayList<>(); screenModButtons.put(label, buttons); }
             buttons.add(key); key.setOnClickListener(v -> toggleScreenModifier(label));
@@ -1284,7 +1327,7 @@ public final class MainActivity extends Activity {
         if (buttons != null) for (TextView key : buttons) applyScreenModifierStyle(key, on);
         updateScreenModStatus();
     }
-    private void applyScreenModifierStyle(TextView key, boolean on) { key.setTextColor(on ? Color.WHITE : INK); key.setBackground(on ? round(BLUE, 4) : roundStroke(CARD, 4, LINE)); }
+    private void applyScreenModifierStyle(TextView key, boolean on) { key.setTextColor(on ? Color.WHITE : INK); key.setBackground(on ? round(BLUE, 6) : roundStroke(CARD, 6, LINE)); }
     private void clearScreenModifiers() { screenMods.clear(); for (List<TextView> buttons : screenModButtons.values()) for (TextView key : buttons) applyScreenModifierStyle(key, false); updateScreenModStatus(); }
     private void updateScreenModStatus() {
         if (screenModStatus == null) return;
@@ -1329,6 +1372,69 @@ public final class MainActivity extends Activity {
             }
             try { httpPostTimeout("/api/mouse", json("action", "move", "dx", dx, "dy", dy), 4000); } catch (Exception ignored) { }
             try { Thread.sleep(16); } catch (InterruptedException e) { Thread.currentThread().interrupt(); synchronized (screenMouseLock) { screenMousePumping = false; } return; }
+        }
+    }
+    // 触摸板手势：单指滑动 = 相对移动；单指轻点 = 左键；双指轻点 = 右键；双指上下滑 = 滚轮（每 30dp 一格，一格 120）。
+    private final class ScreenTouchpad implements View.OnTouchListener {
+        private final int slop = Math.max(dp(8), ViewConfiguration.get(MainActivity.this).getScaledTouchSlop());
+        private boolean multi, moved, wheeling;
+        private float downX, downY, lastX, lastY, resX, resY;
+        private float twoLastX, twoLastY, twoTravelX, twoTravelY, wheelAccum;
+
+        @Override public boolean onTouch(View v, MotionEvent ev) {
+            switch (ev.getActionMasked()) {
+                case MotionEvent.ACTION_DOWN:
+                    multi = false; moved = false; wheeling = false;
+                    downX = lastX = ev.getX(); downY = lastY = ev.getY(); resX = 0f; resY = 0f;
+                    twoLastX = downX; twoLastY = downY; twoTravelX = 0f; twoTravelY = 0f; wheelAccum = 0f;
+                    v.getParent().requestDisallowInterceptTouchEvent(true);
+                    return true;
+                case MotionEvent.ACTION_POINTER_DOWN:
+                    if (!multi) { multi = true; wheeling = false; twoTravelX = 0f; twoTravelY = 0f; wheelAccum = 0f; }
+                    twoLastX = average(ev, true); twoLastY = average(ev, false);
+                    return true;
+                case MotionEvent.ACTION_MOVE:
+                    if (multi) {
+                        if (ev.getPointerCount() < 2) return true;
+                        float ax = average(ev, true), ay = average(ev, false);
+                        float dx = ax - twoLastX, dy = ay - twoLastY; twoLastX = ax; twoLastY = ay;
+                        twoTravelX += dx; twoTravelY += dy;
+                        if (!moved && Math.hypot(twoTravelX, twoTravelY) > slop) moved = true;
+                        if (!wheeling && Math.abs(twoTravelY) > slop && Math.abs(twoTravelY) > Math.abs(twoTravelX)) wheeling = true;
+                        if (wheeling) {
+                            wheelAccum -= dy; // 手指向上滑 → 滚轮向上（Windows 正数）
+                            int step = dp(SCREEN_WHEEL_STEP_DP), notches = 0;
+                            while (wheelAccum >= step) { wheelAccum -= step; notches++; }
+                            while (wheelAccum <= -step) { wheelAccum += step; notches--; }
+                            if (notches != 0) postSimple("/api/mouse", json("action", "wheel", "dy", notches * SCREEN_WHEEL_DELTA), () -> { });
+                        }
+                        return true;
+                    }
+                    float x = ev.getX(), y = ev.getY();
+                    if (!moved && Math.hypot(x - downX, y - downY) > slop) moved = true;
+                    float fx = (x - lastX) * SCREEN_MOUSE_SENSITIVITY + resX, fy = (y - lastY) * SCREEN_MOUSE_SENSITIVITY + resY;
+                    int mdx = Math.round(fx), mdy = Math.round(fy); resX = fx - mdx; resY = fy - mdy;
+                    lastX = x; lastY = y;
+                    if (mdx != 0 || mdy != 0) queueScreenMouseMove(mdx, mdy);
+                    return true;
+                case MotionEvent.ACTION_POINTER_UP:
+                    return true;
+                case MotionEvent.ACTION_UP:
+                    v.getParent().requestDisallowInterceptTouchEvent(false);
+                    if (multi) { if (!moved) postSimple("/api/mouse", json("action", "click", "button", "right"), () -> { }); }
+                    else if (!moved) postSimple("/api/mouse", json("action", "click", "button", "left"), () -> { });
+                    return true;
+                case MotionEvent.ACTION_CANCEL:
+                    v.getParent().requestDisallowInterceptTouchEvent(false);
+                    return true;
+                default:
+                    return true;
+            }
+        }
+        private float average(MotionEvent ev, boolean xAxis) {
+            float sum = 0f; int count = ev.getPointerCount();
+            for (int i = 0; i < count; i++) sum += xAxis ? ev.getX(i) : ev.getY(i);
+            return count == 0 ? 0f : sum / count;
         }
     }
     private void openTerminal() {
