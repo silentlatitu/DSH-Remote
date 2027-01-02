@@ -7,6 +7,9 @@ All notable changes follow Keep a Changelog and Semantic Versioning.
 ### Added
 - Encrypted cold storage: Android 设置 → 数据 → 加密冷存储 encrypts App cache files (untouched for 90 days, or least-recently-used files when free space is below 1 GB) with AES-256-GCM on the phone. Each file gets a random 256-bit DEK and 96-bit IV; the DEK is wrapped by a non-exportable Android Keystore key. The bridge adds `/api/cold/put|list|get|delete` (opaque ciphertext + JSON index only; 200 MB per file and 8 GB quota by default, tunable via `DSH_COLD_MAX_FILE_MB` / `DSH_COLD_QUOTA_MB`), Range downloads and `lastAccessed` updates. Android `versionCode` 123.
 
+### Changed
+- Screen casting no longer starts `dsh-remote-native.exe capture` for every frame. A persistent `capture-loop` child keeps its GDI/GDI+ objects and JPEG memory stream alive and streams `u32 LE length + JPEG` records; on Windows 8+ it captures with DXGI Desktop Duplication (staging texture → top-down DIB section, cursor composited on the scaled target) and reuses the cached JPEG when the desktop pixels (SSE4.2 CRC32 compare) and cursor did not change. The bridge (`bridge/screenudp.py`) starts one loop per distinct monitor/width/quality/crop request, shares its latest frame between subscribers, sends fps changes on stdin and falls back to the one-shot `capture` callback (GDI `BitBlt`) when the loop is unavailable.
+
 ## [1.2.4] - 2026-12-30
 
 ### Security

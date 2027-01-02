@@ -734,10 +734,10 @@ def _crop_bounds(x: int, y: int, width: int, height: int, crop_x: int | None, cr
     return left, top, crop_width, crop_height
 
 
-def screenshot(monitor: int = -1, width: int = 1280, crop_x: int | None = None, crop_y: int | None = None,
-               crop_width: int | None = None, crop_height: int | None = None, quality: int = 92) -> bytes:
-    if os.name != "nt":
-        raise RuntimeError("Screenshots require Windows")
+def screenshot_geometry(monitor: int = -1, width: int = 1280, crop_x: int | None = None,
+                        crop_y: int | None = None, crop_width: int | None = None,
+                        crop_height: int | None = None) -> tuple[int, int, int, int, int, int]:
+    """Return (x, y, source_width, source_height, output_width, output_height)."""
     displays = screens()
     selected = next((item for item in displays if item["id"] == monitor), None)
     if selected:
@@ -750,6 +750,15 @@ def screenshot(monitor: int = -1, width: int = 1280, crop_x: int | None = None, 
     x, y, shot_width, shot_height = _crop_bounds(x, y, shot_width, shot_height, crop_x, crop_y, crop_width, crop_height)
     width = max(1, min(int(width or shot_width), shot_width, 7680))
     height = max(1, round(shot_height * width / shot_width))
+    return x, y, shot_width, shot_height, width, height
+
+
+def screenshot(monitor: int = -1, width: int = 1280, crop_x: int | None = None, crop_y: int | None = None,
+               crop_width: int | None = None, crop_height: int | None = None, quality: int = 92) -> bytes:
+    if os.name != "nt":
+        raise RuntimeError("Screenshots require Windows")
+    x, y, shot_width, shot_height, width, height = screenshot_geometry(
+        monitor, width, crop_x, crop_y, crop_width, crop_height)
     quality = max(1, min(int(quality), 100))
     if quality == 92 and dshstream.native_available():
         global _NATIVE_SCREEN_DIR
@@ -832,6 +841,31 @@ $g.Dispose();$g2.Dispose();$src.Dispose();$bmp.Dispose();$ms.Dispose()
     if result.returncode or not result.stdout.startswith(b"\xff\xd8"):
         raise RuntimeError(result.stderr.decode("utf-8", "replace")[-500:] or "Screenshot failed")
     return result.stdout
+
+
+def screen_capture_loop(monitor: int = -1, width: int = 1280, quality: int = 92, crop_x: int | None = None,
+                        crop_y: int | None = None, crop_width: int | None = None, crop_height: int | None = None,
+                        fps: int = 60) -> list[str] | None:
+    """argv of a persistent native ``capture-loop`` process, or None to use one-shot capture.
+
+    The loop keeps its GDI/GDI+ objects alive, so the per-frame cost is just
+    the desktop readback + scaling + JPEG encode instead of also paying for a
+    process start and file round-trip on every frame.
+    """
+    if os.name != "nt" or not dshstream.native_available():
+        return None
+    try:
+        x, y, shot_width, shot_height, out_width, out_height = screenshot_geometry(
+            monitor, width, crop_x, crop_y, crop_width, crop_height)
+    except (ValueError, OSError):
+        return None
+    quality = max(1, min(int(quality), 100))
+    fps = max(1, min(int(fps), 120))
+    return [str(dshstream.NATIVE_EXE), "capture-loop",
+            "--x", str(x), "--y", str(y),
+            "--src-width", str(shot_width), "--src-height", str(shot_height),
+            "--width", str(out_width), "--height", str(out_height),
+            "--quality", str(quality), "--fps", str(fps)]
 
 
 class _Shell:
@@ -2668,7 +2702,8 @@ def main() -> None:
     if os.environ.get("DSH_SCREEN_UDP", "1") != "0":
         try:
             screen_port = int(os.environ.get("DSH_SCREEN_UDP_PORT", str(screenudp.DEFAULT_PORT)))
-            screen_udp = screenudp.ScreenUdp(screen_port, screenshot, SECURITY.authenticate, allow=_lan_source_allowed)
+            screen_udp = screenudp.ScreenUdp(screen_port, screenshot, SECURITY.authenticate,
+                                             allow=_lan_source_allowed, capture_loop=screen_capture_loop)
             screen_udp.start()
         except OSError:
             screen_udp = None

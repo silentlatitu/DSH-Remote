@@ -2,14 +2,19 @@
 from __future__ import annotations
 
 import json
+import os
+import shutil
 import socket
 import sys
+import tempfile
 import time
 import unittest
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "bridge"))
 import screenudp
+
+FAKE_LOOP = Path(__file__).resolve().with_name("fake_capture_loop.py")
 
 
 def fake_jpeg(size: int, seed: int = 0) -> bytes:
@@ -220,6 +225,174 @@ class ScreenUdpTests(unittest.TestCase):
         self.client.settimeout(0.2)
         with self.assertRaises(socket.timeout):
             self.client.recv(2048)
+
+
+class PersistentCaptureLoopTests(unittest.TestCase):
+    """ScreenUdp with the persistent ``capture-loop`` fast path.
+
+    A small Python script (fake_capture_loop.py) stands in for the native
+    process: it speaks the same length-prefixed stdout protocol and stdin
+    control lines, without needing Windows or a real desktop.
+    """
+
+    def setUp(self) -> None:
+        self.root = tempfile.mkdtemp(prefix="screenudp-loop-")
+        self.commands: list[dict] = []
+        self.states: list[str] = []
+        self.one_shot: list[dict] = []
+        self.roles = {"admin-token": "admin", "device-token": "device", "ro-token": "readonly"}
+        self.jpeg = fake_jpeg(4000, 11)
+
+        def factory(**kwargs):
+            self.commands.append(kwargs)
+            state = os.path.join(self.root, f"loop{len(self.states)}")
+            os.makedirs(state, exist_ok=True)
+            self.states.append(state)
+            return [sys.executable, str(FAKE_LOOP), "--state", state,
+                    "--fps", str(kwargs.get("fps", 60)), "--width", str(kwargs.get("width", 1280))]
+
+        def capture(**kwargs):
+            self.one_shot.append(kwargs)
+            return self.jpeg
+
+        self.capture = capture
+        self.server = screenudp.ScreenUdp(0, capture, self.roles.get, timeout=3.0,
+                                          capture_loop=factory)
+        self.server.start()
+        self.clients: list[socket.socket] = []
+        self.client = self.new_client()
+
+    def new_client(self) -> socket.socket:
+        client = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        client.bind(("127.0.0.1", 0))
+        client.settimeout(0.05)
+        self.clients.append(client)
+        return client
+
+    def send_sub(self, client=None, token: str = "admin-token", **overrides) -> None:
+        message = {"type": "screen-sub", "token": token, "monitor": 1, "width": 640,
+                   "quality": 70, "fps": 60}
+        message.update(overrides)
+        (client or self.client).sendto(json.dumps(message).encode("utf-8"),
+                                       ("127.0.0.1", self.server.port))
+
+    def read_frame(self, client=None, timeout: float = 2.0) -> bytes | None:
+        client = client or self.client
+        assembler = screenudp.FrameAssembler()
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            try:
+                data = client.recv(2048)
+            except socket.timeout:
+                continue
+            except ConnectionResetError:
+                continue
+            frame = assembler.feed(data)
+            if frame is not None:
+                return frame
+        return None
+
+    def wait_until(self, predicate, timeout: float = 3.0) -> bool:
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            if predicate():
+                return True
+            time.sleep(0.01)
+        return predicate()
+
+    def tearDown(self) -> None:
+        for client in self.clients:
+            client.close()
+        self.server.stop()
+        shutil.rmtree(self.root, ignore_errors=True)
+
+    @staticmethod
+    def sequence(frame: bytes) -> int:
+        return int(frame[2:10].decode("ascii"))
+
+    def test_loop_frames_flow_without_one_shot_capture(self) -> None:
+        self.assertEqual(self.commands, [], "no capture loop starts before a subscription")
+        self.send_sub()
+        frame = self.read_frame()
+        self.assertIsNotNone(frame)
+        self.assertTrue(frame.startswith(b"\xff\xd8") and frame.endswith(b"\xff\xd9"))
+        self.assertEqual(self.sequence(frame), 1)
+        self.assertEqual(self.one_shot, [])
+        self.assertEqual(len(self.commands), 1)
+        self.assertEqual(self.commands[0]["width"], 640)
+        self.assertEqual(self.commands[0]["quality"], 70)
+        self.assertEqual(self.commands[0]["fps"], 60)
+        # successive frames come from the same loop
+        self.assertGreater(self.sequence(self.read_frame()), 1)
+        self.assertEqual(len(self.commands), 1)
+        self.assertEqual(self.one_shot, [])
+
+    def test_two_subscribers_with_same_params_share_one_loop(self) -> None:
+        second = self.new_client()
+        self.send_sub()
+        self.send_sub(second)
+        self.assertIsNotNone(self.read_frame())
+        self.assertIsNotNone(self.read_frame(second))
+        self.assertEqual(len(self.commands), 1)
+        self.assertIsNotNone(self.read_frame())
+        self.assertIsNotNone(self.read_frame(second))
+        self.assertEqual(len(self.commands), 1)
+        self.assertEqual(self.one_shot, [])
+
+    def test_fps_change_uses_control_line_and_new_geometry_restarts_loop(self) -> None:
+        self.send_sub()
+        self.assertIsNotNone(self.read_frame())
+        self.assertTrue(self.wait_until(lambda: len(self.states) == 1))
+        state = self.states[0]
+        self.send_sub(fps=20)
+        fps_file = os.path.join(state, "fps.txt")
+        self.assertTrue(self.wait_until(lambda: os.path.exists(fps_file)))
+        with open(fps_file, encoding="utf-8") as handle:
+            self.assertEqual(handle.read().strip(), "20.0")
+        self.assertEqual(len(self.commands), 1, "fps changes are sent to the running loop")
+        self.send_sub(width=800)
+        self.assertTrue(self.wait_until(lambda: len(self.commands) == 2))
+        self.assertEqual(self.commands[-1]["width"], 800)
+        self.assertTrue(self.wait_until(
+            lambda: os.path.exists(os.path.join(state, "closed.txt"))),
+            "the loop for the old geometry was not stopped")
+        self.assertTrue(self.wait_until(lambda: self.read_frame() is not None))
+        self.assertEqual(self.one_shot, [])
+
+    def test_loop_dying_before_first_frame_falls_back_to_one_shot(self) -> None:
+        def broken_factory(**kwargs):
+            self.commands.append(kwargs)
+            return [sys.executable, "-c", "pass"]
+
+        self.server.stop()
+        self.server = screenudp.ScreenUdp(0, self.capture, self.roles.get, timeout=3.0,
+                                          capture_loop=broken_factory)
+        self.server.start()
+        self.send_sub()
+        self.assertEqual(self.read_frame(), self.jpeg)
+        self.assertTrue(self.wait_until(lambda: len(self.one_shot) >= 1))
+        self.assertTrue(self.server.stream_broken)
+        self.assertEqual(self.one_shot[0]["width"], 640)
+        self.assertEqual(self.server.groups, {})
+
+    def test_stop_closes_the_capture_loop(self) -> None:
+        self.send_sub()
+        self.assertIsNotNone(self.read_frame())
+        self.assertTrue(self.wait_until(lambda: len(self.states) == 1))
+        state = self.states[0]
+        self.server.stop()
+        self.assertTrue(self.wait_until(
+            lambda: os.path.exists(os.path.join(state, "closed.txt")), 2.0))
+        self.assertEqual(self.server.groups, {})
+
+    def test_capture_args_map_crop_and_defaults(self) -> None:
+        params = screenudp.subscription_params({"type": "screen-sub", "width": 800, "quality": 60,
+                                                "crop_x": 1, "crop_y": 2, "crop_w": 30, "crop_h": 40})
+        self.assertEqual(screenudp.capture_args(params),
+                         {"monitor": -1, "width": 800, "quality": 60,
+                          "crop_x": 1, "crop_y": 2, "crop_width": 30, "crop_height": 40})
+        self.assertEqual(screenudp.capture_args(screenudp.subscription_params({})),
+                         {"monitor": -1, "width": 1280, "quality": 92})
 
 
 if __name__ == "__main__":
