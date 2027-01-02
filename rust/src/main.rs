@@ -619,10 +619,35 @@ fn capture() -> Result<(), Box<dyn Error>> {
         count: u32,
         parameter: [EncoderParameter; 1],
     }
+    #[repr(C)]
+    struct Point {
+        x: c_int,
+        y: c_int,
+    }
+    // CURSORINFO: cbSize, flags, hCursor, ptScreenPos (user32).
+    #[repr(C)]
+    struct CursorInfo {
+        size: u32,
+        flags: u32,
+        cursor: Handle,
+        position: Point,
+    }
     #[link(name = "user32")]
     extern "system" {
         fn GetDC(window: Handle) -> Handle;
         fn ReleaseDC(window: Handle, dc: Handle) -> c_int;
+        fn GetCursorInfo(info: *mut CursorInfo) -> c_int;
+        fn DrawIconEx(
+            dc: Handle,
+            x: c_int,
+            y: c_int,
+            icon: Handle,
+            width: c_int,
+            height: c_int,
+            step: u32,
+            flicker: Handle,
+            flags: u32,
+        ) -> c_int;
     }
     #[link(name = "gdi32")]
     extern "system" {
@@ -734,6 +759,40 @@ fn capture() -> Result<(), Box<dyn Error>> {
             y,
             0x00CC0020 | 0x40000000,
         );
+        // BitBlt does not include the hardware cursor, so composite it onto the
+        // captured bitmap before scaling / JPEG encoding. CURSOR_SHOWING is 1
+        // and DI_NORMAL is 3; ptScreenPos is in virtual-desktop coordinates,
+        // the same space as the --x/--y capture origin.
+        let mut cursor = CursorInfo {
+            size: std::mem::size_of::<CursorInfo>() as u32,
+            flags: 0,
+            cursor: ptr::null_mut(),
+            position: Point { x: 0, y: 0 },
+        };
+        let cursor_visible = GetCursorInfo(&mut cursor) != 0
+            && (cursor.flags & 1) != 0
+            && !cursor.cursor.is_null();
+        if cursor_visible {
+            let cursor_x = cursor.position.x - x;
+            let cursor_y = cursor.position.y - y;
+            if cursor_x >= 0
+                && cursor_y >= 0
+                && cursor_x < source_width
+                && cursor_y < source_height
+            {
+                DrawIconEx(
+                    source_dc,
+                    cursor_x,
+                    cursor_y,
+                    cursor.cursor,
+                    0,
+                    0,
+                    0,
+                    ptr::null_mut(),
+                    3,
+                );
+            }
+        }
         let scaled = StretchBlt(
             target_dc,
             0,

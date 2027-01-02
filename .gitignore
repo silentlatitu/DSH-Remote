@@ -10,6 +10,7 @@ bridge/file_roots.json
 bridge/freelane.py
 bridge/cloudflared.exe
 bridge/rpc-cache/
+bridge/native-screen-*.jpg
 build/
 dist/
 .android-sdk/

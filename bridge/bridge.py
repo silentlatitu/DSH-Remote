@@ -51,6 +51,7 @@ import notifications
 import otpdelivery
 import phonecontrol
 import qrcodegen
+import screenudp
 import security
 import terminal
 import transfers
@@ -71,6 +72,9 @@ SHOT = HERE / "screen.jpg"
 APK = ROOT / "android" / "DSHRemote-debug.apk"
 VERSION = (ROOT / "VERSION.txt").read_text(encoding="utf-8").splitlines()[0].strip() if (ROOT / "VERSION.txt").exists() else "0.3.83"
 CREATE_NO_WINDOW = 0x08000000
+# Directory where the native capture command could actually write its JPEG
+# scratch file (GDI+ refuses %LOCALAPPDATA% on some locked-down machines).
+_NATIVE_SCREEN_DIR: Path | None = None
 MAX_BODY = 16 * 1024 * 1024
 SID_RE = re.compile(r"^[0-9a-zA-Z_-]{8,64}$")
 REQUEST_ID_RE = re.compile(r"^[0-9A-Za-z_.-]{1,100}$")
@@ -748,23 +752,32 @@ def screenshot(monitor: int = -1, width: int = 1280, crop_x: int | None = None, 
     height = max(1, round(shot_height * width / shot_width))
     quality = max(1, min(int(quality), 100))
     if quality == 92 and dshstream.native_available():
-        target = CENTRAL_TOKEN_DIR / f"native-screen-{uuid.uuid4().hex}.jpg"
-        try:
-            result = subprocess.run([str(dshstream.NATIVE_EXE), "capture", "--x", str(x), "--y", str(y),
-                                     "--src-width", str(shot_width), "--src-height", str(shot_height),
-                                     "--width", str(width), "--height", str(height), "--output", str(target)],
-                                    capture_output=True, timeout=15, creationflags=CREATE_NO_WINDOW)
-            if result.returncode == 0 and target.is_file():
-                data = target.read_bytes()
-                if data.startswith(b"\xff\xd8"):
-                    return data
-        except (OSError, subprocess.SubprocessError):
-            pass
-        finally:
+        global _NATIVE_SCREEN_DIR
+        # GDI+ can refuse to write its JPEG scratch file under %LOCALAPPDATA%
+        # on some locked-down machines (Status 7 / Win32Error). Retry in the
+        # bridge directory before giving up on the native path.
+        name = f"native-screen-{uuid.uuid4().hex}.jpg"
+        directories = ([_NATIVE_SCREEN_DIR] if _NATIVE_SCREEN_DIR is not None else []) + [
+            directory for directory in (CENTRAL_TOKEN_DIR, HERE) if directory != _NATIVE_SCREEN_DIR]
+        for directory in directories:
+            target = directory / name
             try:
-                target.unlink()
-            except OSError:
+                result = subprocess.run([str(dshstream.NATIVE_EXE), "capture", "--x", str(x), "--y", str(y),
+                                         "--src-width", str(shot_width), "--src-height", str(shot_height),
+                                         "--width", str(width), "--height", str(height), "--output", str(target)],
+                                        capture_output=True, timeout=15, creationflags=CREATE_NO_WINDOW)
+                if result.returncode == 0 and target.is_file():
+                    data = target.read_bytes()
+                    if data.startswith(b"\xff\xd8"):
+                        _NATIVE_SCREEN_DIR = directory
+                        return data
+            except (OSError, subprocess.SubprocessError):
                 pass
+            finally:
+                try:
+                    target.unlink()
+                except OSError:
+                    pass
     script = r"""
 $X=[int]$env:DSH_SHOT_X
 $Y=[int]$env:DSH_SHOT_Y
@@ -773,9 +786,31 @@ $H=[int]$env:DSH_SHOT_H
 $OW=[int]$env:DSH_SHOT_OW
 $OH=[int]$env:DSH_SHOT_OH
 Add-Type -AssemblyName System.Drawing
+Add-Type -TypeDefinition @"
+using System;
+using System.Runtime.InteropServices;
+public static class DshRemoteCursor {
+    [StructLayout(LayoutKind.Sequential)] public struct POINT { public int X; public int Y; }
+    [StructLayout(LayoutKind.Sequential)] public struct CURSORINFO { public int cbSize; public int flags; public IntPtr hCursor; public POINT ptScreenPos; }
+    [DllImport("user32.dll")] public static extern bool GetCursorInfo(ref CURSORINFO info);
+    [DllImport("user32.dll")] public static extern bool DrawIconEx(IntPtr hdc, int x, int y, IntPtr icon, int width, int height, int step, IntPtr flicker, int flags);
+}
+"@
 $src = New-Object System.Drawing.Bitmap $W,$H
 $g = [System.Drawing.Graphics]::FromImage($src)
 $g.CopyFromScreen($X,$Y,0,0,$src.Size)
+try {
+    $ci = New-Object 'DshRemoteCursor+CURSORINFO'
+    $ci.cbSize = [System.Runtime.InteropServices.Marshal]::SizeOf($ci)
+    if ([DshRemoteCursor]::GetCursorInfo([ref]$ci) -and (($ci.flags -band 1) -ne 0) -and ($ci.hCursor -ne [IntPtr]::Zero)) {
+        $cx = $ci.ptScreenPos.X - $X
+        $cy = $ci.ptScreenPos.Y - $Y
+        if ($cx -ge 0 -and $cy -ge 0 -and $cx -lt $W -and $cy -lt $H) {
+            $hdc = $g.GetHdc()
+            try { [void][DshRemoteCursor]::DrawIconEx($hdc, $cx, $cy, $ci.hCursor, 0, 0, 0, [IntPtr]::Zero, 3) } finally { $g.ReleaseHdc($hdc) }
+        }
+    }
+} catch { }
 $bmp = New-Object System.Drawing.Bitmap $OW,$OH
 $g2 = [System.Drawing.Graphics]::FromImage($bmp)
 $g2.InterpolationMode = [System.Drawing.Drawing2D.InterpolationMode]::HighQualityBicubic
@@ -2626,6 +2661,17 @@ def main() -> None:
             udp_discovery.start()
         except OSError:
             udp_discovery = None
+    # Screen casting over UDP is LAN-only (same physical-subnet guard as
+    # discovery, never exposed through the tunnel). The authenticated HTTP
+    # /api/screen.jpg endpoint remains as the fallback.
+    screen_udp: screenudp.ScreenUdp | None = None
+    if os.environ.get("DSH_SCREEN_UDP", "1") != "0":
+        try:
+            screen_port = int(os.environ.get("DSH_SCREEN_UDP_PORT", str(screenudp.DEFAULT_PORT)))
+            screen_udp = screenudp.ScreenUdp(screen_port, screenshot, SECURITY.authenticate, allow=_lan_source_allowed)
+            screen_udp.start()
+        except OSError:
+            screen_udp = None
     if os.environ.get("DSH_TRAY", "1") != "0":
         TRAY.start()
     def stop(_signum: int = 0, _frame: Any = None) -> None:
@@ -2642,6 +2688,8 @@ def main() -> None:
         MDNS.stop()
         if udp_discovery is not None:
             udp_discovery.stop()
+        if screen_udp is not None:
+            screen_udp.stop()
         TRAY.stop()
         SHELL.close()
         TERMINAL.close_all()

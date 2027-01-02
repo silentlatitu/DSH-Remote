@@ -325,6 +325,32 @@ class QrTests(unittest.TestCase):
 
 
 class DshApiTests(unittest.TestCase):
+    def test_agent_presets_get_chinese_names_and_unknown_fallback(self) -> None:
+        raw = [{"id": "standard", "order": 1, "isDefault": True}, {"id": "chat", "order": 2, "isDefault": False},
+               {"id": "ptc", "order": 3, "isDefault": False}, {"id": "minimal", "order": 4, "isDefault": False},
+               {"id": "cordis", "order": 5, "isDefault": False}, {"id": "custom-x", "order": 6, "isDefault": False}]
+        with mock.patch.object(dshapi, "rpc", return_value={"presets": raw}) as rpc:
+            rows = dshapi.agent_presets()
+        self.assertEqual(rpc.call_args.args, ("agentPresets/list", {}))
+        by_id = {row["id"]: row for row in rows}
+        self.assertEqual(by_id["standard"]["name"], "标准模式")
+        self.assertEqual(by_id["standard"]["description"],
+                         "处理代码、文件和资料，适合大多数任务。Agent 会按需使用检索、编辑和终端等工具。")
+        self.assertEqual(by_id["chat"]["name"], "聊天模式")
+        self.assertIn("按需联网搜索", by_id["chat"]["description"])
+        self.assertEqual(by_id["ptc"]["name"], "PTC 模式")
+        self.assertEqual(by_id["minimal"]["name"], "极简模式")
+        self.assertEqual(by_id["cordis"]["name"], "创造模式")
+        self.assertIn("编写插件", by_id["cordis"]["description"])
+        self.assertEqual(by_id["custom-x"]["name"], "custom-x")
+        self.assertTrue(by_id["standard"]["isDefault"])
+        self.assertEqual(by_id["standard"]["order"], 1)
+        # Legacy RPC shape returns the list directly; it gets names as well.
+        with mock.patch.object(dshapi, "rpc", return_value=[{"id": "standard"}]):
+            legacy = dshapi.agent_presets()
+        self.assertEqual(legacy[0]["name"], "标准模式")
+        self.assertIn("description", legacy[0])
+
     def test_sessions_normalization(self) -> None:
         value = {"sessions": [{"sessionId": "session-123", "name": "Demo", "workingDirectory": "C:/work", "isPinned": True}]}
         with mock.patch.object(dshapi, "rpc", return_value=value), \
@@ -674,9 +700,9 @@ class ReleaseTests(unittest.TestCase):
         harmony = (root / "harmony" / "AppScope" / "app.json5").read_text(encoding="utf-8")
         cargo = (root / "rust" / "Cargo.toml").read_text(encoding="utf-8")
         self.assertIn(f'versionName="{version}"', manifest)
-        self.assertIn('versionCode="123"', manifest)
+        self.assertIn('versionCode="124"', manifest)
         handoff = (root / "HANDOFF.md").read_text(encoding="utf-8")
-        self.assertIn("versionCode 123", handoff)
+        self.assertIn("versionCode 124", handoff)
         self.assertIn(f"versionName: '{version}'", harmony)
         self.assertIn("versionCode: 300114", harmony)
         self.assertIn(f'version = "{version}"', cargo)

@@ -18,6 +18,7 @@ import android.content.SharedPreferences;
 import android.content.pm.PackageInfo;
 import android.content.pm.PackageInstaller;
 import android.content.pm.PackageManager;
+import android.content.pm.ResolveInfo;
 import android.graphics.Bitmap;
 import android.graphics.BitmapFactory;
 import android.graphics.Color;
@@ -52,6 +53,7 @@ import android.view.ViewConfiguration;
 import android.view.Window;
 import android.view.WindowManager;
 import android.webkit.MimeTypeMap;
+import android.widget.ArrayAdapter;
 import android.widget.Button;
 import android.widget.EditText;
 import android.widget.FrameLayout;
@@ -104,6 +106,7 @@ import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import org.json.JSONArray;
@@ -159,7 +162,7 @@ public final class MainActivity extends Activity {
     private int terminalPos;
     private boolean terminalOpen;
     private int terminalPollToken;
-    volatile int screenMonitor = -1, screenQuality = 92, screenDelay = 33;
+    volatile int screenMonitor = -1, screenQuality = 92, screenDelay = 17;
     private String voiceSessionId = "";
     private ColdStore coldStore;
 
@@ -533,14 +536,29 @@ public final class MainActivity extends Activity {
     private void chooseAgentPreset(EditText target) {
         async(() -> new JSONObject(httpGet("/api/dsh/presets")), result -> {
             JSONArray rows = result.optJSONArray("presets");
-            ArrayList<String> ids = new ArrayList<>(); ArrayList<String> labels = new ArrayList<>();
-            ids.add(""); labels.add("留空（使用默认）");
+            ArrayList<String> ids = new ArrayList<>(), labels = new ArrayList<>(), descriptions = new ArrayList<>();
+            ids.add(""); labels.add("留空（使用默认）"); descriptions.add("");
             for (int i = 0; rows != null && i < rows.length(); i++) {
                 JSONObject item = rows.optJSONObject(i); String id = item == null ? "" : item.optString("id", "").trim();
                 if (id.isEmpty()) continue;
-                ids.add(id); labels.add(id + (item.optBoolean("isDefault") ? "（默认）" : ""));
+                String name = item.optString("name", "").trim(); if (name.isEmpty()) name = id;
+                ids.add(id); labels.add(name + (item.optBoolean("isDefault") ? "（默认）" : ""));
+                descriptions.add(item.optString("description", "").trim());
             }
-            new AlertDialog.Builder(this).setTitle("选择 Agent Preset").setItems(labels.toArray(new String[0]), (d, which) -> target.setText(ids.get(which))).setNegativeButton("取消", null).show();
+            ArrayAdapter<String> adapter = new ArrayAdapter<String>(this, android.R.layout.simple_list_item_2, android.R.id.text1, labels) {
+                @Override public View getView(int position, View convertView, ViewGroup parent) {
+                    View view = super.getView(position, convertView, parent);
+                    TextView title = view.findViewById(android.R.id.text1), detail = view.findViewById(android.R.id.text2);
+                    if (title != null) title.setText(labels.get(position));
+                    if (detail != null) {
+                        detail.setText(descriptions.get(position));
+                        detail.setVisibility(descriptions.get(position).isEmpty() ? View.GONE : View.VISIBLE);
+                        detail.setTextColor(MUTED);
+                    }
+                    return view;
+                }
+            };
+            new AlertDialog.Builder(this).setTitle("选择 Agent Preset").setAdapter(adapter, (d, which) -> target.setText(ids.get(which))).setNegativeButton("取消", null).show();
         });
     }
     private JSONObject json(Object... values) {
@@ -1274,23 +1292,99 @@ public final class MainActivity extends Activity {
                 screenX = left; screenY = top; screenWidth = right - left; screenHeight = bottom - top; }
         } catch (Exception ignored) { }
         ui.post(() -> image.setDesktopSize(screenWidth, screenHeight));
-        long nextFrame = System.nanoTime();
-        while (screenRunning && currentPage == 10) { try { boolean highResolution = screenZoom > 1.05f; int captureWidth; String path = "/api/screen.jpg?monitor=" + monitor;
-            int frameLeft = 0, frameTop = 0, frameWidth = screenWidth, frameHeight = screenHeight;
-            if (highResolution) {
-                float[] bounds = image.getVisibleImageBounds(); int cropX = screenX + (int)(bounds[0] * screenWidth), cropY = screenY + (int)(bounds[1] * screenHeight);
-                int cropWidth = Math.max(1, (int)Math.ceil((bounds[2] - bounds[0]) * screenWidth)), cropHeight = Math.max(1, (int)Math.ceil((bounds[3] - bounds[1]) * screenHeight));
-                frameLeft = cropX - screenX; frameTop = cropY - screenY; frameWidth = cropWidth; frameHeight = cropHeight;
-                captureWidth = cropWidth; path += "&x=" + cropX + "&y=" + cropY + "&crop_w=" + cropWidth + "&crop_h=" + cropHeight;
-            } else captureWidth = Math.min(1920, screenWidth);
-            int regionLeft = frameLeft, regionTop = frameTop, regionWidth = frameWidth, regionHeight = frameHeight;
-            byte[] bytes = httpGetBytes(path + "&w=" + captureWidth + "&quality=" + screenQuality); Bitmap frame = BitmapFactory.decodeByteArray(bytes, 0, bytes.length); ui.post(() -> { image.setFrameRegion(regionLeft, regionTop, regionWidth, regionHeight); image.setImageBitmap(frame); });
-            // 30fps pacing on a fixed schedule. If a frame took longer than the
-            // interval, skip the missed slots instead of accumulating sleeps.
-            nextFrame += Math.max(1, screenDelay) * 1_000_000L;
-            long now = System.nanoTime(); if (nextFrame < now) nextFrame = now;
-            long waitNanos = nextFrame - now; if (waitNanos > 0) Thread.sleep(waitNanos / 1_000_000L, (int)(waitNanos % 1_000_000L));
-        } catch (Exception e) { try { Thread.sleep(1500); nextFrame = System.nanoTime(); } catch (InterruptedException ignored) { return; } } } });
+        final int[] region = {0, 0, screenWidth, screenHeight};
+        final AtomicBoolean frameQueued = new AtomicBoolean(false);
+        ScreenUdp.Listener udpListener = jpeg -> {
+            Bitmap bitmap = BitmapFactory.decodeByteArray(jpeg, 0, jpeg.length);
+            if (bitmap == null || !frameQueued.compareAndSet(false, true)) return;
+            int left, top, width, height;
+            synchronized (region) { left = region[0]; top = region[1]; width = region[2]; height = region[3]; }
+            ui.post(() -> { frameQueued.set(false); if (!screenRunning || currentPage != 10) return;
+                image.setFrameRegion(left, top, width, height); image.setImageBitmap(bitmap); });
+        };
+        ScreenUdp udp = null;
+        String udpHost = null;
+        long nextHttp = System.nanoTime();
+        try {
+            while (screenRunning && currentPage == 10) {
+                try {
+                    String host = new URL(serverBase).getHost();
+                    if (!host.equals(udpHost)) {
+                        // LAN-only: never push a token to a tunnel/public endpoint over UDP.
+                        if (udp != null) { udp.stop(); udp = null; }
+                        udpHost = host;
+                        if (isLanHost(host)) {
+                            try {
+                                udp = new ScreenUdp(host, ScreenUdp.DEFAULT_PORT, serverToken,
+                                        screenParams(monitor, screenQuality, screenDelay, Math.min(1920, screenWidth), null), udpListener);
+                                udp.start();
+                            } catch (Exception ignored) { udp = null; }
+                        }
+                    }
+                } catch (Exception ignored) { }
+                boolean highResolution = screenZoom > 1.05f;
+                int captureWidth;
+                int frameLeft = 0, frameTop = 0, frameWidth = screenWidth, frameHeight = screenHeight;
+                int[] crop = null;
+                if (highResolution) {
+                    float[] bounds = image.getVisibleImageBounds(); int cropX = screenX + (int)(bounds[0] * screenWidth), cropY = screenY + (int)(bounds[1] * screenHeight);
+                    int cropWidth = Math.max(1, (int)Math.ceil((bounds[2] - bounds[0]) * screenWidth)), cropHeight = Math.max(1, (int)Math.ceil((bounds[3] - bounds[1]) * screenHeight));
+                    frameLeft = cropX - screenX; frameTop = cropY - screenY; frameWidth = cropWidth; frameHeight = cropHeight;
+                    captureWidth = cropWidth;
+                    crop = new int[]{cropX, cropY, cropWidth, cropHeight};
+                } else captureWidth = Math.min(1920, screenWidth);
+                synchronized (region) { region[0] = frameLeft; region[1] = frameTop; region[2] = frameWidth; region[3] = frameHeight; }
+                if (udp != null) udp.update(screenParams(monitor, screenQuality, screenDelay, captureWidth, crop));
+                long period = Math.max(1, screenDelay) * 1_000_000L;
+                boolean udpLive = udp != null && udp.lastFrameAge() < 1000;
+                long nowNanos = System.nanoTime();
+                if (udpLive) nextHttp = Math.max(nextHttp, nowNanos + period);
+                if (!udpLive && nowNanos >= nextHttp) {
+                    try {
+                        byte[] bytes = httpGetBytes("/api/screen.jpg?monitor=" + monitor + "&w=" + captureWidth + "&quality=" + screenQuality
+                                + (crop == null ? "" : "&x=" + crop[0] + "&y=" + crop[1] + "&crop_w=" + crop[2] + "&crop_h=" + crop[3]));
+                        // UDP may have delivered a newer frame while HTTP was in flight.
+                        if (udp == null || udp.lastFrameAge() >= 1000) {
+                            Bitmap frame = BitmapFactory.decodeByteArray(bytes, 0, bytes.length);
+                            if (frame != null && frameQueued.compareAndSet(false, true)) {
+                                final int left = frameLeft, top = frameTop, width = frameWidth, height = frameHeight;
+                                ui.post(() -> { frameQueued.set(false); if (!screenRunning || currentPage != 10) return;
+                                    image.setFrameRegion(left, top, width, height); image.setImageBitmap(frame); });
+                            }
+                        }
+                    } catch (Exception e) { try { Thread.sleep(1500); } catch (InterruptedException ignored) { break; } nextHttp = System.nanoTime(); continue; }
+                    nextHttp += period;
+                    nowNanos = System.nanoTime();
+                    if (nextHttp < nowNanos) nextHttp = nowNanos;
+                }
+                if (udpLive) Thread.sleep(50);
+                else {
+                    long waitNanos = nextHttp - System.nanoTime();
+                    if (waitNanos > 100_000_000L) waitNanos = 100_000_000L;
+                    if (waitNanos > 1_000_000L) Thread.sleep(waitNanos / 1_000_000L, (int)(waitNanos % 1_000_000L));
+                    else Thread.sleep(1);
+                }
+            }
+        } catch (InterruptedException ignored) { }
+        finally { if (udp != null) udp.stop(); }
+        });
+    }
+    private static int screenFps(int delay) { if (delay <= 17) return 60; if (delay <= 33) return 30; if (delay <= 67) return 15; return Math.max(1, Math.min(60, 1000 / Math.max(1, delay))); }
+    private static JSONObject screenParams(int monitor, int quality, int delay, int width, int[] crop) {
+        JSONObject params = new JSONObject();
+        try {
+            params.put("monitor", monitor); params.put("quality", quality); params.put("fps", screenFps(delay)); params.put("width", width);
+            if (crop != null) { params.put("crop_x", crop[0]); params.put("crop_y", crop[1]); params.put("crop_w", crop[2]); params.put("crop_h", crop[3]); }
+        } catch (JSONException ignored) { }
+        return params;
+    }
+    private boolean isLanHost(String host) {
+        if (host == null || host.isEmpty()) return false;
+        try {
+            for (java.net.InetAddress address : java.net.InetAddress.getAllByName(host))
+                if (address.isLoopbackAddress() || address.isSiteLocalAddress() || address.isLinkLocalAddress()) return true;
+        } catch (Exception ignored) { }
+        return false;
     }
     private Button screenTabButton(String label) { Button b = button(label, null); b.setMinHeight(dp(48)); styleScreenTab(b, false); return b; }
     private LinearLayout.LayoutParams screenButtonParams() { LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, dp(48), 1); lp.setMargins(dp(2), dp(2), dp(2), dp(2)); return lp; }
@@ -1500,10 +1594,104 @@ public final class MainActivity extends Activity {
     }
 
     private void openFun() {
-        pushNav(); currentPage = 12; LinearLayout page = pageBody(page("娱乐"));
-        String[][] apps = {{"网易云音乐", "com.netease.cloudmusic"}, {"QQ 音乐", "com.tencent.qqmusic"}, {"淘宝", "com.taobao.taobao"}, {"京东", "com.jingdong.app.mall"}, {"抖音", "com.ss.android.ugc.aweme"}, {"王者荣耀", "com.tencent.tmgp.sgame"}};
-        for (String[] app : apps) page.addView(row(app[0], v -> { Intent launch = getPackageManager().getLaunchIntentForPackage(app[1]); if (launch != null) startActivity(launch); else toast("应用未安装"); }));
+        pushNav(); currentPage = 12; showFun();
+    }
+    // Fun apps are user-defined: SharedPreferences JSON [{"name","package"}], default empty.
+    private JSONArray funApps() {
+        try { return new JSONArray(prefs.getString("funApps", "[]")); } catch (Exception e) { return new JSONArray(); }
+    }
+    private void saveFunApps(JSONArray apps) { prefs.edit().putString("funApps", apps.toString()).apply(); }
+    private void launchFunApp(String pkg) {
+        Intent launch = getPackageManager().getLaunchIntentForPackage(pkg);
+        if (launch != null) startActivity(launch); else toast("应用未安装");
+    }
+    private void showFun() {
+        LinearLayout page = pageBody(page("娱乐"));
+        JSONArray apps = funApps();
+        if (apps.length() == 0) page.addView(tv("还没有自定义应用。点「＋ 添加」从已安装应用中选择，或手动填写名称和包名。", 13, MUTED));
+        for (int i = 0; i < apps.length(); i++) {
+            JSONObject app = apps.optJSONObject(i); if (app == null) continue;
+            String name = app.optString("name", ""), pkg = app.optString("package", "");
+            final int index = i;
+            LinearLayout line = new LinearLayout(this); line.setGravity(Gravity.CENTER_VERTICAL);
+            TextView label = row(name.isEmpty() ? pkg : name, v -> launchFunApp(pkg));
+            label.setLayoutParams(new LinearLayout.LayoutParams(0, -2, 1));
+            label.setOnLongClickListener(v -> { funAppMenu(index, pkg); return true; });
+            line.addView(label); line.addView(button("编辑", v -> funAppMenu(index, pkg)));
+            page.addView(line);
+        }
+        page.addView(button("＋ 添加", v -> editFunApp(-1)));
+        page.addView(tv("点条目直接启动；长按条目或点「编辑」可修改、删除。", 12, MUTED));
         page.addView(row("插件管理", v -> openPlugins()));
+    }
+    private void funAppMenu(int index, String pkg) {
+        JSONArray apps = funApps();
+        JSONObject app = index >= 0 && index < apps.length() ? apps.optJSONObject(index) : null;
+        String name = app == null ? pkg : app.optString("name", pkg);
+        choices(name, new String[]{"启动", "编辑", "删除"}, which -> {
+            if (which == 0) launchFunApp(pkg);
+            else if (which == 1) editFunApp(index);
+            else confirm("删除应用", "从娱乐列表移除「" + name + "」？", () -> {
+                JSONArray current = funApps();
+                if (index >= 0 && index < current.length()) { current.remove(index); saveFunApps(current); }
+                showFun();
+            });
+        });
+    }
+    private void editFunApp(int index) {
+        JSONArray apps = funApps();
+        JSONObject existing = index >= 0 && index < apps.length() ? apps.optJSONObject(index) : null;
+        LinearLayout box = vertical();
+        EditText name = input("应用名称", existing == null ? "" : existing.optString("name", ""));
+        EditText pkg = input("包名，例如 com.tencent.mm", existing == null ? "" : existing.optString("package", ""));
+        name.setSaveEnabled(false); pkg.setSaveEnabled(false);
+        box.addView(button("从已安装应用选择", v -> chooseInstalledFunApp(name, pkg)));
+        box.addView(tv("名称", 12, MUTED)); box.addView(name);
+        box.addView(tv("包名", 12, MUTED)); box.addView(pkg);
+        AlertDialog dialog = new AlertDialog.Builder(this).setTitle(existing == null ? "添加娱乐应用" : "编辑娱乐应用").setView(box)
+            .setNegativeButton("取消", null).setPositiveButton("保存", null).create();
+        dialog.setOnShowListener(d -> dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(v -> {
+            String appName = name.getText().toString().trim(), packageName = pkg.getText().toString().trim();
+            if (appName.isEmpty() || packageName.isEmpty()) { toast("请填写名称和包名"); return; }
+            JSONArray current = funApps();
+            try {
+                if (existing == null) {
+                    for (int i = 0; i < current.length(); i++) {
+                        JSONObject item = current.optJSONObject(i);
+                        if (item != null && packageName.equals(item.optString("package"))) { toast("该应用已在列表中"); return; }
+                    }
+                    current.put(json("name", appName, "package", packageName));
+                } else if (index >= 0 && index < current.length()) {
+                    JSONObject entry = current.optJSONObject(index); if (entry == null) return;
+                    entry.put("name", appName); entry.put("package", packageName);
+                }
+            } catch (JSONException e) { toast("保存失败：" + e.getMessage()); return; }
+            saveFunApps(current); dialog.dismiss(); showFun();
+        }));
+        dialog.show();
+    }
+    private void chooseInstalledFunApp(EditText name, EditText pkg) {
+        Intent intent = new Intent(Intent.ACTION_MAIN); intent.addCategory(Intent.CATEGORY_LAUNCHER);
+        List<ResolveInfo> activities = getPackageManager().queryIntentActivities(intent, 0);
+        Map<String, String> unique = new LinkedHashMap<>();
+        for (ResolveInfo info : activities) {
+            if (info.activityInfo == null) continue;
+            String packageName = info.activityInfo.packageName;
+            if (packageName == null || packageName.isEmpty() || unique.containsKey(packageName)) continue;
+            CharSequence label = info.loadLabel(getPackageManager());
+            unique.put(packageName, label == null || label.toString().trim().isEmpty() ? packageName : label.toString().trim());
+        }
+        ArrayList<String> sorted = new ArrayList<>(unique.keySet());
+        Collections.sort(sorted, (a, b) -> unique.get(a).compareToIgnoreCase(unique.get(b)));
+        ArrayList<String> labels = new ArrayList<>(), packages = new ArrayList<>(), names = new ArrayList<>();
+        for (String packageName : sorted) {
+            names.add(unique.get(packageName)); packages.add(packageName);
+            labels.add(unique.get(packageName) + " · " + packageName);
+        }
+        if (labels.isEmpty()) { toast("没有找到可启动的应用"); return; }
+        new AlertDialog.Builder(this).setTitle("选择已安装应用").setItems(labels.toArray(new String[0]), (d, which) -> {
+            name.setText(names.get(which)); pkg.setText(packages.get(which));
+        }).setNegativeButton("取消", null).show();
     }
     private void openPlugins() {
         async(() -> new JSONObject(httpGet("/api/dsh/plugins")), result -> { pushNav(); currentPage = 13; LinearLayout page = pageBody(page("插件")); JSONArray rows = result.optJSONArray("plugins");

@@ -839,6 +839,32 @@ def select_permission(sid: str, preset: str) -> Any:
     return rpc("commands/execute", {"sessionId": sid, "sid": sid, "command": f"/permission {preset}"})
 
 
+# Chinese labels shown by DSH NEXT's own preset picker (agent preset page).
+# The RPC only returns id/order/isDefault, so the bridge carries the copy.
+AGENT_PRESET_INFO: dict[str, tuple[str, str]] = {
+    "standard": ("标准模式", "处理代码、文件和资料，适合大多数任务。Agent 会按需使用检索、编辑和终端等工具。"),
+    "chat": ("聊天模式", "接近 DeepSeek 网页端的对话体验：按需联网搜索、阅读链接后作答。不读写文件，也不运行命令。"),
+    "ptc": ("PTC 模式", "包含标准模式的所有能力，更适合批量调用工具，并对结果进行筛选、整理、去重、统计或汇总的任务。"),
+    "minimal": ("极简模式", "Agent 使用终端和图片读取工具，并支持上下文压缩，适合测试和对比其基础表现。"),
+    "cordis": ("创造模式", "用对话定制 DSH：让 Agent 编写插件，添加新功能或界面；也能组合工具和提示词，创建自己的模式。"),
+}
+
+
+def describe_presets(value: Any) -> Any:
+    """Add the Chinese ``name``/``description`` fields to an agent preset list."""
+    items = value["presets"] if isinstance(value, dict) and "presets" in value else value
+    if not isinstance(items, list):
+        return items
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        preset_id = str(item.get("id", ""))
+        info = AGENT_PRESET_INFO.get(preset_id)
+        item["name"] = info[0] if info else preset_id
+        item["description"] = info[1] if info else str(item.get("description") or "")
+    return items
+
+
 def agent_presets() -> Any:
     try:
         value = rpc("agentPresets/list", {})
@@ -846,9 +872,7 @@ def agent_presets() -> Any:
         if exc.code != "not_found":
             raise
         value = rpc("agent/presets", {})
-    if isinstance(value, dict) and "presets" in value:
-        return value["presets"]
-    return value
+    return describe_presets(value)
 
 
 def select_preset(sid: str, preset: str) -> Any:
